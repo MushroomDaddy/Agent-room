@@ -1045,7 +1045,7 @@ function eligibleFree(details, exclude) {
   const tiny = (id) => { const size = String(id).toLowerCase().match(/(?:^|[-_/])(\d+(?:\.\d+)?)b(?:$|[-_:])/); return size ? Number(size[1]) < 4 : false; };
   return details.filter((model) => model.free && model.text && !tiny(model.id) && !exclude.has(model.id)
     && !/(^|\/)(auto|router|free)(:|$)/i.test(model.id)
-    && !/lyria|tts|whisper|embed|moderation|guard|safety|rerank|reward|imagen|image|veo|audio|speech|transcri|retriev|parse|ocr|clip|aqa|live|robotics|computer-use|nano-banana|genie|deep-research|antigravity|translate|customtools|-latest$/i.test(model.id))
+    && !/lyria|tts|whisper|embed|moderation|guard|safety|rerank|reward|imagen|image|veo|audio|speech|transcri|retriev|parse|ocr|clip|aqa|live|robotics|computer-use|nano-banana|genie|orpheus|deep-research|antigravity|translate|customtools|-latest$/i.test(model.id))
     // Large provider catalogs: audition the strongest-looking families first, and only a handful.
     .sort((a, b) => (STRONG_FAMILIES.test(b.id) - STRONG_FAMILIES.test(a.id)) || ((b.score ?? -1) - (a.score ?? -1))
       || (/lite|mini|nano|small/i.test(a.id) - /lite|mini|nano|small/i.test(b.id)) || (versionOf(b.id) - versionOf(a.id)) || ((b.context || 0) - (a.context || 0)))
