@@ -43,7 +43,7 @@ The agent should clone the repository, run `./install.sh`, and verify that both 
 1. Install [Node.js](https://nodejs.org) (the LTS version) if you don't have it.
 2. Download this repository (**Code → Download ZIP**, then unzip it) or `git clone` it.
 3. Double-click **`install.cmd`** in the folder. Or, in PowerShell from the folder, run `powershell -ExecutionPolicy Bypass -File install.ps1`.
-4. Open a **new** terminal window. `agent-room version` should print the version.
+4. Open a **new** terminal window and restart Claude Code, Codex and any other agents so they see the new skill. `agent-room version` should print the version.
 
 This works in PowerShell, Command Prompt, and Git Bash (which Claude Code uses on Windows). To update later, get the new files and run `install.cmd` again.
 
