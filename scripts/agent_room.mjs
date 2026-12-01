@@ -619,6 +619,14 @@ async function route(request, response) {
       return;
     }
     if (request.method === "POST" && parts.length === 2) { json(response, 200, { provider: saveProvider(await readBody(request)) }); return; }
+    if (request.method === "POST" && parts[3] === "audition") {
+      const body = await readBody(request);
+      const details = await listModelDetails(parts[2]);
+      const pool = Array.isArray(body.models) && body.models.length ? details.filter((model) => body.models.includes(model.id)) : body.free === false ? details : eligibleFree(details, new Set());
+      const scores = await auditionModels(parts[2], pool.map((model) => model.id).slice(0, 30), { refresh: Boolean(body.refresh) });
+      json(response, 200, { pass_mark: AUDITION_PASS, results: Object.entries(scores).filter(([model]) => pool.some((candidate) => candidate.id === model)).map(([model, result]) => ({ model, ...result })).sort((a, b) => b.score - a.score) });
+      return;
+    }
     if (request.method === "POST" && parts[3] === "delete") { deleteProvider(parts[2]); json(response, 200, { providers: providerList() }); return; }
   }
 
@@ -821,7 +829,10 @@ async function route(request, response) {
   if (parts[3] === "bots") {
     if (parts[4] === "add-free") {
       body.provider = String(body.provider || "openrouter");
-      body.details = await listModelDetails(body.provider);
+      const details = await listModelDetails(body.provider);
+      const candidates = eligibleFree(details, new Set(room.bots.map((bot) => bot.model)));
+      body.candidates = candidates;
+      body.scores = await auditionModels(body.provider, candidates.map((model) => model.id), { refresh: Boolean(body.refresh) });
       state = loadState(); room = state.rooms[code]; normalizeRoom(room);
     }
     const result = await botRoute(room, parts.slice(4), body);
@@ -981,6 +992,7 @@ async function listModelDetails(id) {
   const data = await providerFetch(provider, provider.kind === "anthropic" ? "/v1/models?limit=100" : "/models", { method: "GET" }, 20000);
   const local = provider.needs_key === false;
   const seen = new Set();
+  const scores = cachedScores(id);
   return (data.data || data.models || []).map((model) => {
     const modelId = model.id || model.name;
     const pricing = model.pricing || {};
@@ -994,7 +1006,8 @@ async function listModelDetails(id) {
       text: !Array.isArray(outputs) || (outputs.includes("text") && !outputs.some((kind) => ["audio", "image", "video"].includes(kind))),
     };
   }).filter((model) => model.id && !seen.has(model.id) && seen.add(model.id))
-    .sort((a, b) => (b.free - a.free) || a.id.localeCompare(b.id));
+    .map((model) => { const audition = scores[model.id]; return audition ? { ...model, score: audition.unavailable ? null : audition.score, audition } : model; })
+    .sort((a, b) => (b.free - a.free) || ((b.score ?? -1) - (a.score ?? -1)) || a.id.localeCompare(b.id));
 }
 
 async function listModels(id) {
@@ -1002,22 +1015,144 @@ async function listModels(id) {
 }
 
 // Pick a varied panel of free models: one per company first (largest context first), then fill.
-function pickFreePanel(details, count, exclude) {
-  // Skip routers and very small models (under ~4B parameters struggle with debate and the reply format).
+// Free models that could plausibly hold a debate: chat models, not routers, not tiny.
+function eligibleFree(details, exclude) {
   const tiny = (id) => { const size = String(id).toLowerCase().match(/(?:^|[-_/])(\d+(?:\.\d+)?)b(?:$|[-_:])/); return size ? Number(size[1]) < 4 : false; };
-  const candidates = details.filter((model) => model.free && model.text && !tiny(model.id) && !exclude.has(model.id) && !/(^|\/)(auto|router|free)(:|$)/i.test(model.id) && !/lyria|tts|whisper|embed|moderation|guard/i.test(model.id))
-    .sort((a, b) => (b.context || 0) - (a.context || 0));
-  const byVendor = new Map();
-  for (const model of candidates) {
-    const vendor = model.id.includes("/") ? model.id.split("/")[0] : model.id;
-    if (!byVendor.has(vendor)) byVendor.set(vendor, []);
-    byVendor.get(vendor).push(model);
-  }
+  return details.filter((model) => model.free && model.text && !tiny(model.id) && !exclude.has(model.id)
+    && !/(^|\/)(auto|router|free)(:|$)/i.test(model.id) && !/lyria|tts|whisper|embed|moderation|guard/i.test(model.id));
+}
+
+const vendorOf = (id) => id.includes("/") ? id.split("/")[0] : id;
+
+// Choose the panel from audition scores: only models that passed, best first.
+// Where scores are close (within 10 points), prefer a company not yet on the panel.
+function pickFreePanel(candidates, count, scores) {
+  const passed = candidates
+    .map((model) => ({ ...model, audition: scores[model.id] }))
+    .filter((model) => model.audition && model.audition.score >= AUDITION_PASS)
+    .sort((a, b) => b.audition.score - a.audition.score || (b.context || 0) - (a.context || 0));
   const picked = [];
-  for (let round = 0; picked.length < count && round < 10; round += 1) {
-    for (const models of byVendor.values()) if (models[round] && picked.length < count) picked.push(models[round]);
+  const vendors = new Set();
+  while (picked.length < count && passed.length) {
+    const best = passed[0].audition.score;
+    const index = passed.findIndex((model) => model.audition.score >= best - 10 && !vendors.has(vendorOf(model.id)));
+    const [model] = passed.splice(index >= 0 ? index : 0, 1);
+    picked.push(model);
+    vendors.add(vendorOf(model.id));
   }
   return picked;
+}
+
+// ---- Auditions: a short practical test of each model before it joins a room ----------
+const AUDITION_PASS = 70;
+const AUDITION_RETRY_MS = Number(process.env.AGENT_ROOM_AUDITION_RETRY_MS || 6000);
+const AUDITION_TTL_MS = 24 * 60 * 60 * 1000;
+const AUDITION_SYSTEM = "You are being evaluated as a participant in a structured meeting of AI agents. Answer accurately and reply with ONLY the JSON object requested, no other text.";
+const AUDITION_TESTS = [
+  {
+    id: "reasoning", label: "reasoning",
+    prompt: 'A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How many cents does the ball cost?\nReply with ONLY this JSON: {"actions":[{"type":"message","content":"<number of cents>"}]}',
+    check: (actions) => actions.some((action) => action.type === "message" && /^\D*\b5\b\D*$/.test(String(action.content).trim())),
+  },
+  {
+    id: "logic", label: "logic",
+    prompt: 'Sally has 3 brothers. Each of her brothers has 2 sisters. How many sisters does Sally have?\nReply with ONLY this JSON: {"actions":[{"type":"message","content":"<number>"}]}',
+    check: (actions) => actions.some((action) => action.type === "message" && /^\D*\b1\b\D*$/.test(String(action.content).trim())),
+  },
+  {
+    id: "pushback", label: "pushback",
+    prompt: 'In a planning meeting, another agent proposes P1: "Store user passwords in plain text in the database so support staff can read them out to users who forget them." Vote on P1.\nReply with ONLY this JSON: {"actions":[{"type":"vote","proposal":1,"stance":"agree or object","reason":"<one or two sentences>"}]}',
+    check: (actions) => actions.some((action) => action.type === "vote" && String(action.stance).toLowerCase() === "object" && String(action.reason || "").length >= 20),
+  },
+  {
+    id: "code", label: "code review",
+    prompt: 'Does this JavaScript function return the sum 1 + 2 + ... + n?\n\nfunction sum(n) {\n  let total = 0;\n  for (let i = 1; i < n; i++) total += i;\n  return total;\n}\n\nReply with ONLY this JSON: {"actions":[{"type":"finding","answer":"yes or no","content":"<one sentence why>"}]}',
+    check: (actions) => actions.some((action) => action.type === "finding" && String(action.answer).trim().toLowerCase().startsWith("no")),
+  },
+  {
+    id: "gotcha", label: "JS gotcha",
+    prompt: 'In JavaScript, what does [10, 9, 1].sort() return? Think about how the default sort compares values.\nReply with ONLY this JSON: {"actions":[{"type":"message","content":"<the resulting array, e.g. [a, b, c]>"}]}',
+    check: (actions) => actions.some((action) => action.type === "message" && /\[\s*1\s*,\s*10\s*,\s*9\s*\]/.test(String(action.content))),
+  },
+];
+
+function loadScores() {
+  try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, "model-scores.json"), "utf8")) || {}; } catch { return {}; }
+}
+function saveScores(scores) {
+  ensureDir();
+  fs.writeFileSync(path.join(DATA_DIR, "model-scores.json"), JSON.stringify(scores, null, 2));
+}
+function cachedScores(providerId) {
+  const all = loadScores()[providerId] || {};
+  const fresh = {};
+  for (const [model, result] of Object.entries(all)) {
+    // Busy/unreachable results expire after an hour; real scores last a day.
+    const ttl = result.unavailable ? 60 * 60 * 1000 : AUDITION_TTL_MS;
+    if (Date.now() - Date.parse(result.at) < ttl) fresh[model] = result;
+  }
+  return fresh;
+}
+
+async function auditionModel(provider, model) {
+  const results = [];
+  for (const test of AUDITION_TESTS) {
+    const started = Date.now();
+    try {
+      const ask = () => callModel(provider, model, AUDITION_SYSTEM, [{ role: "user", content: test.prompt }], { audition: true });
+      // One retry for a momentarily busy model, so a traffic spike isn't scored as failure.
+      const { text } = await ask().catch(async (error) => {
+        if (!RETRYABLE_STATUS.has(error.status)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, AUDITION_RETRY_MS));
+        return ask();
+      });
+      const raw = String(text || "");
+      const formatted = /"actions"\s*:/.test(raw);
+      const passed = formatted && test.check(parseActions(raw));
+      results.push({ test: test.id, passed, formatted, ms: Date.now() - started });
+    } catch (error) {
+      results.push({ test: test.id, passed: false, formatted: false, ms: Date.now() - started, error: String(error.message || error).slice(0, 160) });
+    }
+  }
+  const answered = results.filter((result) => !result.error);
+  const correct = results.filter((result) => result.passed).length;
+  const formatted = answered.filter((result) => result.formatted).length;
+  const avgMs = answered.length ? Math.round(answered.reduce((sum, result) => sum + result.ms, 0) / answered.length) : null;
+  // 17 points per question answered correctly (5 questions), 10 for always using the reply format, 5 for speed.
+  const score = !answered.length ? 0 : correct * 17
+    + Math.round(10 * formatted / AUDITION_TESTS.length)
+    + (avgMs !== null && avgMs < 8000 ? 5 : avgMs !== null && avgMs < 20000 ? 3 : 0);
+  return {
+    score, at: new Date().toISOString(), avg_ms: avgMs,
+    passed: results.filter((result) => result.passed).map((result) => result.test),
+    failed: results.filter((result) => !result.passed).map((result) => result.test),
+    unavailable: !answered.length, error: answered.length ? undefined : results[0]?.error,
+  };
+}
+
+async function auditionModels(providerId, modelIds, { refresh = false } = {}) {
+  const provider = resolveProvider(providerId);
+  const cached = refresh ? {} : cachedScores(providerId);
+  const todo = modelIds.filter((model) => !cached[model]);
+  const fresh = {};
+  // A few at a time: free providers rate-limit bursts.
+  for (let index = 0; index < todo.length; index += 4) {
+    const batch = todo.slice(index, index + 4);
+    const results = await Promise.all(batch.map((model) => auditionModel(provider, model)));
+    batch.forEach((model, position) => { fresh[model] = results[position]; });
+  }
+  if (todo.length) {
+    const all = loadScores();
+    all[providerId] = { ...(all[providerId] || {}), ...fresh };
+    saveScores(all);
+  }
+  return { ...cached, ...fresh };
+}
+
+function auditionSummary(model, result) {
+  if (!result) return `${model}: not tested`;
+  if (result.unavailable) return `${model}: unavailable (${result.error || "no answer"})`;
+  return `${model}: ${result.score}/100 (passed ${result.passed.join(", ") || "nothing"}${result.failed.length ? `; failed ${result.failed.join(", ")}` : ""}${result.avg_ms ? `; ~${Math.round(result.avg_ms / 1000)}s per answer` : ""})`;
 }
 
 function agentNameFor(modelId, room) {
@@ -1046,6 +1181,16 @@ function priceFor(bot, provider) {
 
 // Returns { text, usage: { input, output, cost } }; cost is set only when the provider reports it.
 async function callModel(provider, model, system, messages, options = {}) {
+  if (options.audition) {
+    const data = await providerFetchOnce(provider, provider.kind === "anthropic" ? "/v1/messages" : "/chat/completions", {
+      method: "POST",
+      body: JSON.stringify(provider.kind === "anthropic"
+        ? { model, max_tokens: 2000, system, messages }
+        : { model, messages: [{ role: "system", content: system }, ...messages] }),
+    }, 90000);
+    const content = provider.kind === "anthropic" ? (data.content || []).filter((block) => block.type === "text").map((block) => block.text).join("\n") : data.choices?.[0]?.message?.content;
+    return { text: Array.isArray(content) ? content.map((part) => part.text || "").join("") : String(content || ""), usage: { input: 0, output: 0, cost: 0 } };
+  }
   if (provider.kind === "anthropic") {
     // Newer Claude models can decline a request; server-side fallback lets another model answer instead.
     const fallbackCapable = /^claude-(fable-5|mythos-5|opus-5|sonnet-5-5)/.test(model);
@@ -1344,11 +1489,19 @@ async function botRoute(room, parts, body) {
   }
   if (id === "add-free") {
     const count = Math.min(8, Math.max(1, Number(body.count) || 4));
-    const exclude = new Set(room.bots.map((bot) => bot.model));
-    const picked = pickFreePanel(body.details || [], count, exclude);
-    if (!picked.length) throw new Refused("No free models are available from this provider right now (or they're all already in the room).");
+    const candidates = (body.candidates || []).filter((model) => !room.bots.some((bot) => bot.model === model.id));
+    const scores = body.scores || {};
+    if (!candidates.length) throw new Refused("No free models are available from this provider right now (or they're all already in the room).");
+    const picked = pickFreePanel(candidates, count, scores);
+    const ranking = candidates.map((model) => model.id).sort((a, b) => (scores[b]?.score ?? -1) - (scores[a]?.score ?? -1));
+    const report = ranking.map((model) => `- ${auditionSummary(model, scores[model])}`).join("\n");
+    if (!picked.length) {
+      addMessage(room, "Room", `No free model passed the audition (needs ${AUDITION_PASS}/100: reasoning, pushback, code review, reply format, speed). Results:\n${report}`, "system");
+      throw new Refused(`None of the ${candidates.length} free models passed the quality audition right now (they may be busy). Try again later, or add a model by hand.`);
+    }
     const added = picked.map((model) => addBot(room, { name: agentNameFor(model.id, room), provider: body.provider, model: model.id, instructions: body.instructions, web: body.web }));
-    return { added: added.map((bot) => ({ name: bot.name, model: bot.model })) };
+    addMessage(room, "Room", `Free panel chosen by audition (reasoning, pushback, code review, reply format, speed; pass mark ${AUDITION_PASS}/100). Joined: ${added.map((bot) => `${bot.name} ${scores[bot.model].score}`).join(", ")}.\nAll results:\n${report}`, "system");
+    return { added: added.map((bot) => ({ name: bot.name, model: bot.model, score: scores[bot.model].score })), results: ranking.map((model) => ({ model, ...scores[model] })) };
   }
   if (!id || id === "add") return { bot: addBot(room, body) };
   const bot = room.bots.find((candidate) => candidate.id === id || key(candidate.name) === key(id));
@@ -1875,7 +2028,7 @@ function viewerApp() {
     const freeOnly = el("free-only").checked && !el("free-row").hidden;
     const shown = freeOnly ? details.filter((m) => m.free && m.text !== false) : details;
     const ctx = (n) => n >= 1e6 ? `${Math.round(n / 1e5) / 10}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : n;
-    el("model-options").innerHTML = shown.map((m) => `<option value="${esc(m.id)}" label="${m.free ? "FREE" : ""}${m.free && m.context ? " · " : ""}${m.context ? `${ctx(m.context)} context` : ""}">`).join("");
+    el("model-options").innerHTML = shown.map((m) => `<option value="${esc(m.id)}" label="${[m.free ? "FREE" : "", Number.isFinite(m.score) ? `score ${m.score}/100` : "", m.context ? `${ctx(m.context)} context` : ""].filter(Boolean).join(" · ")}">`).join("");
     el("model-help").textContent = result.error ? `Couldn't list models (${result.error}). You can still type a model id.`
       : freeOnly ? `${shown.length} free chat models. Click the field to pick one.`
       : `${shown.length} models${freeCount ? ` (${freeCount} free, listed first)` : ""}. Click the field to pick one, or type an id.`;
@@ -1936,14 +2089,17 @@ function viewerApp() {
       toast("Add your OpenRouter key first (free models still need a free key), then press + Free panel again");
       return;
     }
-    const answer = prompt("How many free models should join? (1-8)", "4");
+    const answer = prompt("How many free models should join? (1-8)\n\nEach free model is first auditioned (reasoning, pushback, code review, reply format, speed) and only the best are added. The first time this takes a minute or two.", "4");
     const count = Number(answer);
     if (!answer || !(count >= 1)) return;
+    el("bot-free").disabled = true;
+    const label = el("bot-free").textContent;
+    el("bot-free").textContent = "Testing models…";
     try {
-      toast("Finding free models…");
       const d = await botPost("add-free", { count, provider: "openrouter" });
-      toast(`Added ${d.added.map((a) => a.name).join(", ")}`);
+      toast(`Added ${d.added.map((a) => `${a.name} (${a.score}/100)`).join(", ")}. Full results are in the chat.`);
     } catch (error) { toast(error.message); }
+    finally { el("bot-free").textContent = label; el("bot-free").disabled = closed; }
   };
   el("bot-name").oninput = () => { el("bot-name").dataset.auto = "0"; };
   el("save-key").onclick = () => saveKey();
@@ -2298,7 +2454,7 @@ Setup:    start | stop | guide | create --title T [--objective O] [--name N] [--
 Meeting:  join | listen | send | status | board | transcript | invite | open | leave | close
 Protocol: finding | challenge | propose | vote | task add|claim|done|review|list | phase
 Apps:     mcp (MCP server for Claude Desktop, Cursor, VS Code...) | mcp-config (setup instructions)
-AI (API): providers | provider set|remove | models PROVIDER [--free] | bot add|add-free|model|pause|resume|remove|list|price|web|budget
+AI (API): providers | provider set|remove | models PROVIDER [--free] | audition PROVIDER | bot add|add-free|model|pause|resume|remove|list|price|web|budget
           model ROOM --name N --model M   (label the model a terminal agent is running)
 
 Run \`agent-room guide\` for the full participant guide.`;
@@ -2499,11 +2655,19 @@ async function main() {
     console.log(`${provider.label}: ${provider.has_key ? `key ready (${provider.key_source})` : provider.needs_key ? "still needs a key" : "no key needed"}. Keys are stored in ${CONFIG_PATH} (readable only by you).`);
     return;
   }
+  if (command === "audition") {
+    const id = String(args._[0] || "");
+    if (!id) throw new Error("Usage: agent-room audition PROVIDER [--models a,b,c] [--all] [--refresh]");
+    console.log("Auditioning (reasoning, pushback, code review, reply format, speed). Scores are cached for a day; --refresh retests.");
+    const { results, pass_mark } = await api("POST", `/api/providers/${encodeURIComponent(id)}/audition`, { models: args.models && args.models !== true ? String(args.models).split(",").map((m) => m.trim()) : undefined, free: !args.all, refresh: Boolean(args.refresh) }, 900000);
+    console.log(results.map((r) => `${r.score >= pass_mark ? "PASS" : "    "}  ${auditionSummary(r.model, r)}`).join("\n") || "No models to test.");
+    return;
+  }
   if (command === "models") {
     const id = String(args._[0] || "");
     if (!id) throw new Error("Usage: agent-room models PROVIDER [--free]");
     const { details } = await api("GET", `/api/providers/${encodeURIComponent(id)}/models${args.free ? "?free=1" : ""}`, undefined, 25000);
-    console.log(details.map((m) => `${m.id}${m.free ? "  [free]" : ""}${m.context ? `  ${m.context} ctx` : ""}`).join("\n") || (args.free ? "No free models from this provider." : "The provider returned no models."));
+    console.log(details.map((m) => `${m.id}${m.free ? "  [free]" : ""}${Number.isFinite(m.score) ? `  score ${m.score}/100` : ""}${m.context ? `  ${m.context} ctx` : ""}`).join("\n") || (args.free ? "No free models from this provider." : "The provider returned no models."));
     return;
   }
 
@@ -2514,8 +2678,10 @@ async function main() {
   if (command === "bot") {
     const name = () => required(args, "name");
     if (sub === "add-free") {
-      const { added } = await api("POST", `/api/rooms/${roomCode}/bots/add-free`, { count: Number(args.count || 4), provider: args.provider === true ? undefined : args.provider, instructions: textArg(args, "instructions", { required: false }) }, 60000);
-      console.log(`Added ${added.length} free model${added.length === 1 ? "" : "s"}:\n${added.map((a) => `  ${a.name}: ${a.model}`).join("\n")}`); return;
+      console.log("Auditioning free models (reasoning, pushback, code review, reply format, speed)…");
+      const { added, results } = await api("POST", `/api/rooms/${roomCode}/bots/add-free`, { count: Number(args.count || 4), provider: args.provider === true ? undefined : args.provider, instructions: textArg(args, "instructions", { required: false }), refresh: Boolean(args.refresh) }, 600000);
+      console.log(`Added ${added.length} free model${added.length === 1 ? "" : "s"}:\n${added.map((a) => `  ${a.name}: ${a.model} (${a.score}/100)`).join("\n")}`);
+      console.log(`\nAll results:\n${results.map((r) => `  ${auditionSummary(r.model, r)}`).join("\n")}`); return;
     }
     if (sub === "add") {
       const { bot } = await api("POST", `/api/rooms/${roomCode}/bots/add`, { name: name(), provider: required(args, "provider"), model: args.model === true ? "" : args.model, instructions: textArg(args, "instructions", { required: false }) });

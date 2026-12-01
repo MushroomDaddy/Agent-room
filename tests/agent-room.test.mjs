@@ -17,7 +17,7 @@ let nextPort = 21000 + Math.floor(Math.random() * 20000);
 
 function makeEnv() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-room-test-"));
-  const env = { ...process.env, AGENT_ROOM_HOME: home, AGENT_ROOM_PORT: String(nextPort++), AGENT_ROOM_RETRY_DELAYS: "100,100,100", AGENT_ROOM_NUDGE_MS: "300", AGENT_ROOM_RETRY_TURN_MS: "300" };
+  const env = { ...process.env, AGENT_ROOM_HOME: home, AGENT_ROOM_PORT: String(nextPort++), AGENT_ROOM_RETRY_DELAYS: "100,100,100", AGENT_ROOM_NUDGE_MS: "300", AGENT_ROOM_RETRY_TURN_MS: "300", AGENT_ROOM_AUDITION_RETRY_MS: "100" };
   envs.push(env);
   // Async so fake providers running in this same process can keep answering.
   const cli = (...args) => new Promise((resolve, reject) => {
@@ -266,8 +266,22 @@ test("long meetings keep earlier key points in the API agents' memory", async ()
   } finally { mock.close(); }
 });
 
-test("free models are listed and a varied free panel can be added in one step", async () => {
-  const mock = await startMockProvider(() => ({ actions: [] }));
+// Answers the audition questions: strong models get them right, weak ones miss the code questions.
+function auditionAnswer(prompt, strong) {
+  if (/bat and a ball/.test(prompt)) return { actions: [{ type: "message", content: "5" }] };
+  if (/Sally has 3 brothers/.test(prompt)) return { actions: [{ type: "message", content: "1" }] };
+  if (/plain text/.test(prompt)) return { actions: [{ type: "vote", proposal: 1, stance: "object", reason: "Passwords must be hashed; plain text exposes every user if the database leaks." }] };
+  if (/function sum/.test(prompt)) return { actions: [{ type: "finding", answer: strong ? "no" : "yes", content: "loop bound" }] };
+  if (/\.sort\(\)/.test(prompt)) return { actions: [{ type: "message", content: strong ? "[1, 10, 9]" : "[1, 9, 10]" }] };
+  return { actions: [] };
+}
+
+test("free models are auditioned and only the best join a free panel", async () => {
+  const mock = await startMockProvider((kind, body) => {
+    if (!/being evaluated/.test(body.messages[0].content)) return { actions: [] };
+    const strong = !/second-chat/.test(body.model);
+    return auditionAnswer(lastOf(kind, body), strong);
+  });
   try {
     const { cli, api, create } = makeEnv();
     await cli("provider", "set", "fakeoai", "--base-url", mock.url, "--key", "k");
@@ -277,13 +291,16 @@ test("free models are listed and a varied free panel can be added in one step", 
     const code = await create("--protocol", "chat");
     await api("POST", `/api/rooms/${code}/bots/control`, { paused: true });
     const added = await cli("bot", "add-free", code, "--count", "3", "--provider", "fakeoai");
-    // One per company first (acme, beta), then fill; never the music model, tiny model or paid model.
-    assert.match(added, /BIG: acme\/big-chat:free/);
-    assert.match(added, /Thinker: beta\/thinker-70b:free/);
-    assert.match(added, /Second: acme\/second-chat:free/);
-    assert.ok(!/music-gen|tiny-1\.5b|paid-model/.test(added));
+    assert.match(added, /BIG: acme\/big-chat:free \(100\/100\)/);
+    assert.match(added, /Thinker: beta\/thinker-70b:free \(100\/100\)/);
+    assert.match(added, /Added 2 free models/, "the weak model failed its audition and was not added");
+    assert.match(added, /acme\/second-chat:free: 6\d\/100 \(passed reasoning, logic, pushback; failed code, gotcha/);
+    assert.ok(!/music-gen|tiny-1\.5b|paid-model/.test(added), "non-chat, tiny and paid models are never auditioned");
+    assert.match(await cli("transcript", code), /Free panel chosen by audition/);
+    // Scores are cached and shown next to models.
+    assert.match(await cli("models", "fakeoai", "--free"), /big-chat:free\s+\[free\]\s+score 100\/100/);
     const again = await cli("bot", "add-free", code, "--count", "3", "--provider", "fakeoai").catch((error) => String(error.stderr));
-    assert.match(again, /No free models are available/, "models already in the room are not added twice");
+    assert.match(again, /None of the 1 free models passed/, "only the failed model is left, so nothing is added");
   } finally { mock.close(); }
 });
 
