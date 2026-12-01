@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.8.1";
+const VERSION = "0.8.2";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -919,7 +919,24 @@ function deleteProvider(id) {
   if (config.providers?.[id]) { delete config.providers[id]; saveConfig(config); }
 }
 
+// Busy or rate-limited providers (common with free models) are retried with backoff,
+// honouring Retry-After, before the turn counts as a failure.
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504, 529]);
+const RETRY_DELAYS_MS = (process.env.AGENT_ROOM_RETRY_DELAYS || "4000,12000,30000").split(",").map(Number);
+
 async function providerFetch(provider, endpoint, options = {}, timeout = 240000) {
+  for (let attempt = 0; ; attempt += 1) {
+    try { return await providerFetchOnce(provider, endpoint, options, timeout); }
+    catch (error) {
+      if (!RETRYABLE_STATUS.has(error.status) || attempt >= RETRY_DELAYS_MS.length) throw error;
+      const hinted = Number(error.retryAfter) * 1000;
+      const delay = Math.min(60000, Number.isFinite(hinted) && hinted > 0 ? hinted : RETRY_DELAYS_MS[attempt]);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+async function providerFetchOnce(provider, endpoint, options = {}, timeout = 240000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   const apiKey = providerKey(provider);
@@ -935,7 +952,7 @@ async function providerFetch(provider, endpoint, options = {}, timeout = 240000)
     if (!response.ok) {
       const detail = data.error?.message || data.error?.type || data.message || data.raw || response.statusText;
       const error = new Error(`${provider.label || provider.id} returned ${response.status}: ${String(detail).slice(0, 300)}`);
-      error.status = response.status; error.body = data;
+      error.status = response.status; error.body = data; error.retryAfter = response.headers.get("retry-after");
       throw error;
     }
     return data;
