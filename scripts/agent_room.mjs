@@ -1037,15 +1037,18 @@ async function listModels(id) {
 
 // Pick a varied panel of free models: one per company first (largest context first), then fill.
 // Free models that could plausibly hold a debate: chat models, not routers, not tiny.
-const STRONG_FAMILIES = /kimi|glm|deepseek|qwen-?3|gpt-oss|nemotron.*(ultra|super)|llama-?4|mistral-(large|medium)|devstral|codestral|minimax|gemini.*(pro|flash)|ernie|flint|command-a/i;
+const STRONG_FAMILIES = /kimi|glm|deepseek|qwen-?3|gpt-oss|nemotron.*(ultra|super)|llama-?4|mistral-(large|medium)|devstral|codestral|minimax|gemini-\d|ernie|flint|command-a/i;
+// Newer first within a family: "gemini-3.8-flash" before "gemini-2.5-flash".
+const versionOf = (id) => Number(String(id).split("/").pop().match(/(\d+(?:\.\d+)?)/)?.[1] || 0);
 const FREE_PER_PROVIDER = 10;
 function eligibleFree(details, exclude) {
   const tiny = (id) => { const size = String(id).toLowerCase().match(/(?:^|[-_/])(\d+(?:\.\d+)?)b(?:$|[-_:])/); return size ? Number(size[1]) < 4 : false; };
   return details.filter((model) => model.free && model.text && !tiny(model.id) && !exclude.has(model.id)
     && !/(^|\/)(auto|router|free)(:|$)/i.test(model.id)
-    && !/lyria|tts|whisper|embed|moderation|guard|safety|rerank|reward|imagen|image|veo|audio|speech|transcri|retriev|parse|ocr|clip|aqa|live|robotics|computer-use/i.test(model.id))
+    && !/lyria|tts|whisper|embed|moderation|guard|safety|rerank|reward|imagen|image|veo|audio|speech|transcri|retriev|parse|ocr|clip|aqa|live|robotics|computer-use|nano-banana|genie|deep-research|antigravity|translate|customtools|-latest$/i.test(model.id))
     // Large provider catalogs: audition the strongest-looking families first, and only a handful.
-    .sort((a, b) => (STRONG_FAMILIES.test(b.id) - STRONG_FAMILIES.test(a.id)) || ((b.score ?? -1) - (a.score ?? -1)) || ((b.context || 0) - (a.context || 0)))
+    .sort((a, b) => (STRONG_FAMILIES.test(b.id) - STRONG_FAMILIES.test(a.id)) || ((b.score ?? -1) - (a.score ?? -1))
+      || (/lite|mini|nano|small/i.test(a.id) - /lite|mini|nano|small/i.test(b.id)) || (versionOf(b.id) - versionOf(a.id)) || ((b.context || 0) - (a.context || 0)))
     .slice(0, FREE_PER_PROVIDER);
 }
 
