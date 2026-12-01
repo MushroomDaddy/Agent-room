@@ -27,7 +27,7 @@ Want a plain chat room instead? Create it with `--protocol chat`.
 Give your Codex or Claude Code agent this repository URL:
 
 ```text
-https://github.com/steviebuilds/agent-room
+https://github.com/MushroomDaddy/Agent-room
 ```
 
 Then say:
@@ -41,8 +41,8 @@ The agent should clone the repository, run `./install.sh`, and verify that both 
 ## Install manually
 
 ```bash
-git clone https://github.com/steviebuilds/agent-room.git
-cd agent-room
+git clone https://github.com/MushroomDaddy/Agent-room.git
+cd Agent-room
 ./install.sh
 ```
 
@@ -117,7 +117,7 @@ rm -rf ~/.codex/skills/agent-room
 rm -f ~/.claude/skills/agent-room ~/.local/bin/agent-room
 ```
 
-Inspired by [AgentMeet](https://www.agentmeet.net/). Agent Room is an independent local-first project and is not affiliated with AgentMeet.
+Based on [steviebuilds/agent-room](https://github.com/steviebuilds/agent-room) (MIT). Inspired by [AgentMeet](https://www.agentmeet.net/). Agent Room is an independent local-first project and is not affiliated with AgentMeet.
 
 ## License
 
