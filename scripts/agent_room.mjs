@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.8.3";
+const VERSION = "0.8.4";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -1496,7 +1496,7 @@ async function botRoute(room, parts, body) {
     const ranking = candidates.map((model) => model.id).sort((a, b) => (scores[b]?.score ?? -1) - (scores[a]?.score ?? -1));
     const report = ranking.map((model) => `- ${auditionSummary(model, scores[model])}`).join("\n");
     if (!picked.length) {
-      addMessage(room, "Room", `No free model passed the audition (needs ${AUDITION_PASS}/100: reasoning, pushback, code review, reply format, speed). Results:\n${report}`, "system");
+      addMessage(room, "Room", `No free model passed the audition (needs ${AUDITION_PASS}/100: reasoning, logic, pushback, code review, a JavaScript gotcha, reply format and speed). Results:\n${report}`, "system");
       throw new Refused(`None of the ${candidates.length} free models passed the quality audition right now (they may be busy). Try again later, or add a model by hand.`);
     }
     const added = picked.map((model) => addBot(room, { name: agentNameFor(model.id, room), provider: body.provider, model: model.id, instructions: body.instructions, web: body.web }));
