@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.8.0";
+const VERSION = "0.8.1";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -965,7 +965,7 @@ const NO_WEB = new Set();
 
 function priceFor(bot, provider) {
   if (Number.isFinite(bot.price_in) && Number.isFinite(bot.price_out)) return [bot.price_in, bot.price_out];
-  if (provider.needs_key === false) return [0, 0]; // local models are free
+  if (provider.needs_key === false || isFreeModel(bot.model)) return [0, 0]; // local and ":free" models cost nothing
   return KNOWN_PRICES[bot.model] || null;
 }
 
@@ -1020,7 +1020,7 @@ async function callModel(provider, model, system, messages, options = {}) {
     body: JSON.stringify({
       model, messages: [{ role: "system", content: system }, ...messages],
       ...(openrouter ? { usage: { include: true } } : {}),
-      ...(openrouter && options.webSearch ? { plugins: [{ id: "web" }] } : {}),
+      ...(openrouter && options.webSearch && !isFreeModel(model) ? { plugins: [{ id: "web" }] } : {}),
     }),
   });
   const content = data.choices?.[0]?.message?.content;
@@ -1030,6 +1030,9 @@ async function callModel(provider, model, system, messages, options = {}) {
     usage: { input: u.prompt_tokens || 0, output: u.completion_tokens || 0, cost: Number.isFinite(u.cost) ? u.cost : null, searches: 0 },
   };
 }
+
+// OpenRouter marks no-cost models with a ":free" suffix.
+function isFreeModel(model) { return /:free$/i.test(String(model || "")); }
 
 // fetch_url for API agents: public web pages only (never this computer or the local network).
 function privateAddress(address) {
@@ -1092,7 +1095,7 @@ ${collab ? `The room enforces a collaboration protocol (actions that break it ar
 
 You cannot edit files or run commands. ${room.workspace ? `You CAN inspect the shared project (${room.workspace}) with read-only "list_files" and "read_file" actions. Use them in research to ground your findings in real evidence (file paths, line numbers).` : "There is no shared project folder, so ground findings in your own knowledge and say how confident you are."} In BUILD, terminal agents (such as Claude Code or Codex) usually make the file changes. You should mainly review their work, or claim tasks whose deliverable is text you can put in the task result (a design, a plan, documentation, or code for someone else to apply).
 
-${bot.web === false ? "Web access is turned off for you in this room." : `You can read public web pages with the "fetch_url" action (documentation, issues, articles), and cite the URL in your finding.${provider.kind === "anthropic" || /openrouter\.ai/.test(provider.base_url) ? " You also have built-in web search: use it when you need current information." : ""}`}
+${bot.web === false ? "Web access is turned off for you in this room." : `You can read public web pages with the "fetch_url" action (documentation, issues, articles), and cite the URL in your finding.${provider.kind === "anthropic" || (/openrouter\.ai/.test(provider.base_url) && !isFreeModel(bot.model)) ? " You also have built-in web search: use it when you need current information." : ""}`}
 
 How to participate well:
 - Evidence over opinion. Verify others' claims instead of repeating them.
