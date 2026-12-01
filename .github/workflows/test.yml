@@ -19,8 +19,8 @@ jobs:
           - os: ubuntu-latest
             node: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ matrix.node }}
       - name: Test suite
@@ -31,8 +31,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - name: Run install.ps1 (Windows PowerShell 5.1)
@@ -49,7 +49,7 @@ jobs:
         run: |
           $bin = Join-Path $env:RUNNER_TEMP "home\.local\bin"
           & "$bin\agent-room.cmd" version
-          $out = & "$bin\agent-room.cmd" create --title "Windows check" --name Host
+          $out = (& "$bin\agent-room.cmd" create --title "Windows check" --name Host) -join "`n"
           $out
           if (-not ($out -match "AM-[A-Z0-9]+")) { throw "room was not created" }
           $code = $Matches[0]
@@ -85,8 +85,8 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - name: Install and use
