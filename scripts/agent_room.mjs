@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.8.2";
+const VERSION = "0.8.3";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -931,6 +931,8 @@ function deleteProvider(id) {
 // Busy or rate-limited providers (common with free models) are retried with backoff,
 // honouring Retry-After, before the turn counts as a failure.
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504, 529]);
+const NUDGE_DELAY_MS = Number(process.env.AGENT_ROOM_NUDGE_MS || 20000);   // silent turn that still owes the room an action
+const RETRY_TURN_MS = Number(process.env.AGENT_ROOM_RETRY_TURN_MS || 45000); // whole turn failed; try again later
 const RETRY_DELAYS_MS = (process.env.AGENT_ROOM_RETRY_DELAYS || "4000,12000,30000").split(",").map(Number);
 
 async function providerFetch(provider, endpoint, options = {}, timeout = 240000) {
@@ -1330,7 +1332,7 @@ async function botRoute(room, parts, body) {
   if (id === "control") {
     if (body.paused !== undefined) {
       room.bots_paused = Boolean(body.paused);
-      if (!room.bots_paused) { room.bot_streak = 0; for (const bot of room.bots) bot.force_turn = true; }
+      if (!room.bots_paused) { room.bot_streak = 0; for (const bot of room.bots) { bot.force_turn = true; bot.retry_after = undefined; bot.nudges = 0; } }
       addMessage(room, "Room", room.bots_paused ? "API agents paused." : "API agents resumed.", "system");
     }
     if (body.limit !== undefined) room.bot_turn_limit = Math.min(500, Math.max(1, Number(body.limit) || 30));
@@ -1353,7 +1355,7 @@ async function botRoute(room, parts, body) {
   if (!bot) throw new Refused(`No API agent '${id}' in this room`, 404);
   const participant = findParticipant(room, bot.name);
   if (verb === "remove") { removeParticipant(room, bot.name); return { removed: bot.name }; }
-  if (verb === "poke") { bot.force_turn = true; return { bot }; }
+  if (verb === "poke") { bot.force_turn = true; bot.retry_after = undefined; return { bot }; }
   if (body.model !== undefined) {
     const model = String(body.model).trim().slice(0, 200);
     if (!model) throw new Refused("Model can't be empty", 400);
@@ -1374,7 +1376,7 @@ async function botRoute(room, parts, body) {
   if (body.enabled !== undefined && Boolean(body.enabled) !== bot.enabled) {
     bot.enabled = Boolean(body.enabled);
     if (participant) participant.paused = !bot.enabled;
-    if (bot.enabled) { bot.force_turn = true; bot.error_count = 0; bot.last_error = ""; }
+    if (bot.enabled) { bot.force_turn = true; bot.error_count = 0; bot.last_error = ""; bot.retry_after = undefined; bot.nudges = 0; }
     addMessage(room, "Room", `${bot.name} ${bot.enabled ? "is back in the discussion" : "was paused by the human"}.`, "system");
   }
   return { bot };
@@ -1383,6 +1385,7 @@ async function botRoute(room, parts, body) {
 function botWantsTurn(room, bot) {
   const me = findParticipant(room, bot.name);
   if (!me || !bot.enabled) return false;
+  if (bot.retry_after && Date.now() < Date.parse(bot.retry_after)) return false;
   if (bot.force_turn) return true;
   return room.messages.some((message) => message.id > (me.last_read_id || 0)
     && key(message.sender) !== key(me.name)
@@ -1417,6 +1420,12 @@ async function runRoomBots(code) {
   } finally {
     roomRunning.delete(code);
     if (roomRerun.delete(code)) scheduleBots(code, 300);
+    else {
+      // Agents waiting out a delay (a retry after an error, or a nudge after a silent turn).
+      const room = loadState().rooms[code];
+      const due = (room?.bots || []).filter((bot) => bot.enabled && bot.force_turn && bot.retry_after).map((bot) => Date.parse(bot.retry_after));
+      if (due.length && room.status === "open" && !room.bots_paused) scheduleBots(code, Math.max(1000, Math.min(...due) - Date.now() + 200));
+    }
   }
 }
 
@@ -1438,7 +1447,7 @@ async function botTurn(code, botId) {
     const me = bot && findParticipant(room, bot.name);
     if (!bot || !me) return null;
     bot.force_turn = false;
-    bot.last_turn_at = now();
+    bot.last_turn_at = new Date().toISOString(); // millisecond precision: whoever waited longest goes next
     if (room.budget && (room.spent || 0) >= room.budget) {
       room.bots_paused = true;
       addMessage(room, "Room", `API agents paused: this room reached its $${room.budget.toFixed(2)} spending budget (spent ~$${room.spent.toFixed(2)}). Raise the budget and press Resume to continue.`, "phase");
@@ -1467,7 +1476,10 @@ async function botTurn(code, botId) {
   const spend = { input: 0, output: 0, cost: 0, priced: true, searches: 0 };
   const price = priceFor(bot, provider);
   try {
-    for (let round = 0; round < 5; round += 1) {
+    const LOOKUP_ROUNDS = 4;
+    let lookupRounds = 0;
+    let forcedPost = false;
+    for (let round = 0; round < 7; round += 1) {
       const { text: reply, usage } = await callModel(provider, bot.model, start.system, conversation, { webSearch: bot.web !== false });
       spend.input += usage.input; spend.output += usage.output; spend.searches += usage.searches || 0;
       if (usage.cost !== null && usage.cost !== undefined) spend.cost += usage.cost;
@@ -1476,9 +1488,21 @@ async function botTurn(code, botId) {
       const actions = parseActions(reply);
       const lookups = actions.filter((action) => LOOKUP_ACTIONS.has(action.type)).slice(0, 6);
       const room0 = loadState().rooms[code];
-      if (lookups.length && round < 4) {
+      const posts = actions.filter((candidate) => !LOOKUP_ACTIONS.has(candidate.type));
+      if (lookups.length && !posts.length && lookupRounds < LOOKUP_ROUNDS) {
+        lookupRounds += 1;
+        const left = LOOKUP_ROUNDS - lookupRounds;
         const results = (await Promise.all(lookups.map((action) => action.type === "fetch_url" ? (bot.web === false ? `fetch_url: web access is turned off for ${bot.name}.` : fetchUrl(action.url)) : lookup(room0?.workspace, action)))).join("\n\n");
-        conversation.push({ role: "assistant", content: reply }, { role: "user", content: `${results}\n\nContinue: respond with a JSON object of actions (more lookups, or what you want to post).` });
+        const nudge = left > 0
+          ? `You have ${left} lookup round${left === 1 ? "" : "s"} left this turn. Post as soon as you have enough evidence; don't spend every round reading.`
+          : "That was your last lookup round. Now POST what you found (finding, challenge, proposal, vote or review) using the evidence you have. Lookup actions will not run again this turn.";
+        conversation.push({ role: "assistant", content: reply }, { role: "user", content: `${results}\n\n${nudge}\nRespond with a JSON object of actions.` });
+        continue;
+      }
+      // Out of lookups but still trying to look things up instead of posting: ask once more for a post.
+      if (!posts.length && lookups.length && !forcedPost) {
+        forcedPost = true;
+        conversation.push({ role: "assistant", content: reply }, { role: "user", content: "No more lookups are available this turn. Post now with what you already know: respond with a JSON object containing at least one posting action (finding, challenge, propose, vote, task_*, or message)." });
         continue;
       }
       const refusals = [];
@@ -1495,7 +1519,7 @@ async function botTurn(code, botId) {
         // Everything this agent posted is already "read" by it.
         actor.last_read_id = Math.max(actor.last_read_id || 0, ...room.messages.filter((message) => key(message.sender) === key(actor.name)).map((message) => message.id));
       });
-      if (refusals.length && round < 4) {
+      if (refusals.length && round < 6) {
         conversation.push({ role: "assistant", content: reply }, { role: "user", content: `The room refused:\n- ${refusals.join("\n- ")}\nAdjust and respond with a JSON object of actions, or {"actions": []}.` });
         continue;
       }
@@ -1508,6 +1532,17 @@ async function botTurn(code, botId) {
   withRoom(code, (room) => {
     if (posted) room.bot_streak += 1;
     const live = room.bots.find((candidate) => candidate.id === botId);
+    if (live && posted) { live.nudges = 0; live.retry_after = undefined; }
+    if (live && !posted && !errorMessage && room.protocol === "collab") {
+      // The agent said nothing but its next step needs it to act (e.g. no finding yet in research).
+      const me = findParticipant(room, live.name);
+      const owes = me && ((room.phase === "research" && !me.findings) || (room.phase === "debate" && (!me.challenges || room.proposals.some((proposal) => proposal.status === "open" && !proposal.votes[key(me.name)]))));
+      if (owes && (live.nudges || 0) < 2) {
+        live.nudges = (live.nudges || 0) + 1;
+        live.force_turn = true;
+        live.retry_after = new Date(Date.now() + NUDGE_DELAY_MS).toISOString();
+      }
+    }
     if (live) {
       live.tokens_in = (live.tokens_in || 0) + spend.input;
       live.tokens_out = (live.tokens_out || 0) + spend.output;
@@ -1532,7 +1567,9 @@ async function botTurn(code, botId) {
         const open = room.proposals.findLast((proposal) => proposal.status === "open");
         if (open && room.phase === "debate") evaluateProposal(room, open);
       } else {
-        addMessage(room, "Room", `${live.name} couldn't respond (attempt ${live.error_count} of 3): ${errorMessage}`, "system");
+        addMessage(room, "Room", `${live.name} couldn't respond (attempt ${live.error_count} of 3): ${errorMessage}. Trying again shortly.`, "system");
+        live.force_turn = true;
+        live.retry_after = new Date(Date.now() + RETRY_TURN_MS * live.error_count).toISOString();
       }
     } else if (live) live.error_count = 0;
   });

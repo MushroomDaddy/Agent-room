@@ -17,7 +17,7 @@ let nextPort = 21000 + Math.floor(Math.random() * 20000);
 
 function makeEnv() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-room-test-"));
-  const env = { ...process.env, AGENT_ROOM_HOME: home, AGENT_ROOM_PORT: String(nextPort++) };
+  const env = { ...process.env, AGENT_ROOM_HOME: home, AGENT_ROOM_PORT: String(nextPort++), AGENT_ROOM_RETRY_DELAYS: "100,100,100", AGENT_ROOM_NUDGE_MS: "300", AGENT_ROOM_RETRY_TURN_MS: "300" };
   envs.push(env);
   // Async so fake providers running in this same process can keep answering.
   const cli = (...args) => new Promise((resolve, reject) => {
@@ -284,6 +284,43 @@ test("free models are listed and a varied free panel can be added in one step", 
     assert.ok(!/music-gen|tiny-1\.5b|paid-model/.test(added));
     const again = await cli("bot", "add-free", code, "--count", "3", "--provider", "fakeoai").catch((error) => String(error.stderr));
     assert.match(again, /No free models are available/, "models already in the room are not added twice");
+  } finally { mock.close(); }
+});
+
+test("rooms with only API agents don't stall: read-only agents are made to post, quiet or failing agents retry", async () => {
+  let gemmaCalls = 0;
+  const mock = await startMockProvider((kind, body) => {
+    const system = body.messages[0].content; const last = lastOf(kind, body);
+    const me = system.match(/You are (\w+),/)[1];
+    // Like real agents: once you've posted your finding, wait quietly for the others.
+    if (/You have posted \d+ finding/.test(stepOf(promptOf(kind, body)))) return { actions: [] };
+    if (me === "Reader") {
+      // Only ever wants to read more files, until it's told lookups are over.
+      if (/No more lookups are available|last lookup round/.test(last)) return { actions: [{ type: "finding", content: "Reader: done reading", source: "README.md" }] };
+      return { actions: [{ type: "read_file", path: "README.md" }] };
+    }
+    if (me === "Quiet") {
+      // Says nothing on its first turn, then contributes when nudged.
+      const quietCalls = mock.requests.filter((r) => /You are Quiet,/.test(r.body.messages[0].content)).length;
+      return quietCalls === 1 ? { actions: [] } : { actions: [{ type: "finding", content: "Quiet: here is my evidence" }] };
+    }
+    gemmaCalls += 1;
+    if (gemmaCalls <= 4) return { status: 503, body: { error: { message: "Provider busy" } } };
+    return { actions: [{ type: "finding", content: "Busy: finally through" }] };
+  });
+  try {
+    const { cli, create } = makeEnv();
+    await cli("provider", "set", "fakeoai", "--base-url", mock.url, "--key", "k");
+    const code = await create("--workspace", ROOT);
+    await cli("leave", code, "--name", "Host");
+    await cli("bot", "add", code, "--name", "Reader", "--provider", "fakeoai", "--model", "m");
+    await cli("bot", "add", code, "--name", "Quiet", "--provider", "fakeoai", "--model", "m");
+    await cli("bot", "add", code, "--name", "Busy", "--provider", "fakeoai", "--model", "m");
+    await waitFor(async () => /Phase: DEBATE/.test(await cli("board", code)), "all three post findings and debate opens", 60000);
+    const transcript = await cli("transcript", code);
+    assert.match(transcript, /Reader: done reading/);
+    assert.match(transcript, /Quiet: here is my evidence/);
+    assert.match(transcript, /Busy couldn't respond \(attempt 1 of 3\)[\s\S]*Busy: finally through/);
   } finally { mock.close(); }
 });
 
