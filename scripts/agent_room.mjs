@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.8.4";
+const VERSION = "0.8.5";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -612,7 +612,8 @@ async function route(request, response) {
     if (request.method === "GET" && parts[3] === "models") {
       try {
         const details = await listModelDetails(parts[2]);
-        const shown = url.searchParams.get("free") ? details.filter((model) => model.free) : details;
+        const allowed = details.filter((model) => !(isFreeModel(model.id) && model.audition && !model.audition.unavailable && model.audition.score < AUDITION_PASS));
+        const shown = url.searchParams.get("free") ? allowed.filter((model) => model.free) : allowed;
         json(response, 200, { models: shown.map((model) => model.id), details: shown });
       }
       catch (error) { json(response, error.status === 404 ? 404 : 502, { error: error.message }); }
@@ -834,6 +835,14 @@ async function route(request, response) {
       body.candidates = candidates;
       body.scores = await auditionModels(body.provider, candidates.map((model) => model.id), { refresh: Boolean(body.refresh) });
       state = loadState(); room = state.rooms[code]; normalizeRoom(room);
+    } else if (parts[4] !== "control" && body.model !== undefined) {
+      const existing = parts[4] && parts[4] !== "add" ? room.bots.find((bot) => bot.id === parts[4] || key(bot.name) === key(parts[4])) : null;
+      const model = String(body.model || "").trim();
+      const providerId = String(body.provider || existing?.provider || "");
+      if (model && isFreeModel(model) && providerId && (!existing || model !== existing.model || body.provider)) {
+        body.audition = await auditionOne(resolveProvider(providerId).id, model);
+        state = loadState(); room = state.rooms[code]; normalizeRoom(room);
+      }
     }
     const result = await botRoute(room, parts.slice(4), body);
     saveState(state); notify(code);
@@ -1155,6 +1164,25 @@ function auditionSummary(model, result) {
   return `${model}: ${result.score}/100 (passed ${result.passed.join(", ") || "nothing"}${result.failed.length ? `; failed ${result.failed.join(", ")}` : ""}${result.avg_ms ? `; ~${Math.round(result.avg_ms / 1000)}s per answer` : ""})`;
 }
 
+// Free models must earn their seat: only ones that pass the audition may join a room or be switched to.
+function freeModelBlocked(result) {
+  return !result || result.unavailable || result.score < AUDITION_PASS;
+}
+function assertFreeAllowed(model, result) {
+  if (!isFreeModel(model) || !freeModelBlocked(result)) return;
+  const rule = `Only free models that pass the quality audition (${AUDITION_PASS}/100: reasoning, logic, pushback, code review, a JavaScript gotcha, reply format, speed) are allowed.`;
+  if (!result) throw new Refused(`${model} hasn't been auditioned yet. ${rule}`);
+  if (result.unavailable) throw new Refused(`${model} didn't answer its audition (${result.error || "busy"}), so it can't join right now. ${rule} Try again later or pick another free model.`);
+  throw new Refused(`${model} scored ${result.score}/100, below the pass mark, so it isn't allowed in (${auditionSummary(model, result)}). ${rule} See the best ones with: agent-room audition openrouter`);
+}
+
+// Audition one free model on demand (cached for a day; a cached "busy" result is retried).
+async function auditionOne(providerId, model) {
+  const cached = cachedScores(providerId)[model];
+  if (cached && !cached.unavailable) return cached;
+  return (await auditionModels(providerId, [model], { refresh: true }))[model];
+}
+
 function agentNameFor(modelId, room) {
   const stem = String(modelId).split("/").pop().replace(/:free$/i, "").split(/[-_.:]/)[0] || "Agent";
   const base = stem.length <= 3 ? stem.toUpperCase() : stem[0].toUpperCase() + stem.slice(1);
@@ -1464,6 +1492,7 @@ function addBot(room, body) {
   const provider = resolveProvider(String(body.provider || ""));
   const model = String(body.model || provider.default_model || "").trim().slice(0, 200);
   if (!model) throw new Refused(`Choose a model for ${name}`, 400);
+  assertFreeAllowed(model, body.audition);
   const bot = { id: crypto.randomUUID().slice(0, 8), name, provider: provider.id, model, instructions: String(body.instructions || "").trim().slice(0, 4000), enabled: true, last_error: "", force_turn: true, turns: 0, web: body.web !== false, tokens_in: 0, tokens_out: 0, cost: 0, unpriced_tokens: 0 };
   room.bots.push(bot);
   room.participants.push({ name, role: "agent", api: true, provider: provider.id, model, joined_at: now(), last_seen: now(), last_read_id: 0, color: nextParticipantColor(room), findings: 0, challenges: 0 });
@@ -1499,7 +1528,7 @@ async function botRoute(room, parts, body) {
       addMessage(room, "Room", `No free model passed the audition (needs ${AUDITION_PASS}/100: reasoning, logic, pushback, code review, a JavaScript gotcha, reply format and speed). Results:\n${report}`, "system");
       throw new Refused(`None of the ${candidates.length} free models passed the quality audition right now (they may be busy). Try again later, or add a model by hand.`);
     }
-    const added = picked.map((model) => addBot(room, { name: agentNameFor(model.id, room), provider: body.provider, model: model.id, instructions: body.instructions, web: body.web }));
+    const added = picked.map((model) => addBot(room, { name: agentNameFor(model.id, room), provider: body.provider, model: model.id, instructions: body.instructions, web: body.web, audition: scores[model.id] }));
     addMessage(room, "Room", `Free panel chosen by audition (reasoning, pushback, code review, reply format, speed; pass mark ${AUDITION_PASS}/100). Joined: ${added.map((bot) => `${bot.name} ${scores[bot.model].score}`).join(", ")}.\nAll results:\n${report}`, "system");
     return { added: added.map((bot) => ({ name: bot.name, model: bot.model, score: scores[bot.model].score })), results: ranking.map((model) => ({ model, ...scores[model] })) };
   }
@@ -1514,6 +1543,7 @@ async function botRoute(room, parts, body) {
     if (!model) throw new Refused("Model can't be empty", 400);
     if (body.provider) { const provider = resolveProvider(String(body.provider)); bot.provider = provider.id; if (participant) participant.provider = provider.id; }
     if (model !== bot.model || body.provider) {
+      assertFreeAllowed(model, body.audition);
       bot.model = model; bot.last_error = ""; bot.price_in = undefined; bot.price_out = undefined;
       if (participant) participant.model = model;
       addMessage(room, "Room", `${bot.name} switched to ${model}${body.provider ? ` via ${resolveProvider(bot.provider).label}` : ""}.`, "system");
@@ -2030,7 +2060,7 @@ function viewerApp() {
     const ctx = (n) => n >= 1e6 ? `${Math.round(n / 1e5) / 10}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : n;
     el("model-options").innerHTML = shown.map((m) => `<option value="${esc(m.id)}" label="${[m.free ? "FREE" : "", Number.isFinite(m.score) ? `score ${m.score}/100` : "", m.context ? `${ctx(m.context)} context` : ""].filter(Boolean).join(" · ")}">`).join("");
     el("model-help").textContent = result.error ? `Couldn't list models (${result.error}). You can still type a model id.`
-      : freeOnly ? `${shown.length} free chat models. Click the field to pick one.`
+      : freeOnly ? `${shown.length} free chat models, best scores first. Free models must pass a quick audition (70/100) to join; untested ones are tested when you add them.`
       : `${shown.length} models${freeCount ? ` (${freeCount} free, listed first)` : ""}. Click the field to pick one, or type an id.`;
   }
   async function saveKey() {
@@ -2109,7 +2139,9 @@ function viewerApp() {
       if (provider === "__custom" || !el("key-row").hidden && el("bot-key").value.trim()) { if (!(await saveKey())) return; provider = el("bot-provider").value; }
       const p = providerById(provider);
       if (p && p.needs_key && !p.has_key) { toast(`Add your ${p.label} API key first`); return; }
-      await botPost("add", { name: el("bot-name").value.trim(), provider, model: el("bot-model").value.trim(), instructions: el("bot-instructions").value.trim() });
+      const model = el("bot-model").value.trim();
+      if (/:free$/i.test(model)) toast(`Auditioning ${model}… free models must pass before they join (up to a minute).`);
+      await botPost("add", { name: el("bot-name").value.trim(), provider, model, instructions: el("bot-instructions").value.trim() });
       el("bot-form").hidden = true; el("bot-instructions").value = ""; el("bot-name").value = "";
       toast("Agent added. It will read the room and respond.");
     } catch (error) { toast(error.message); }
@@ -2119,6 +2151,7 @@ function viewerApp() {
     if (select) {
       let model = select.value;
       if (model === "__other") { model = prompt("Model id (exactly as the provider names it):", ""); if (!model) { renderBots(); return; } }
+      if (/:free$/i.test(model)) toast(`Auditioning ${model}… free models must pass before they join (up to a minute).`);
       try { await botPost(select.dataset.bot, { model }); toast(`Switched to ${model}`); } catch (error) { toast(error.message); }
       select.blur(); renderBots(); return;
     }
@@ -2684,10 +2717,10 @@ async function main() {
       console.log(`\nAll results:\n${results.map((r) => `  ${auditionSummary(r.model, r)}`).join("\n")}`); return;
     }
     if (sub === "add") {
-      const { bot } = await api("POST", `/api/rooms/${roomCode}/bots/add`, { name: name(), provider: required(args, "provider"), model: args.model === true ? "" : args.model, instructions: textArg(args, "instructions", { required: false }) });
+      const { bot } = await api("POST", `/api/rooms/${roomCode}/bots/add`, { name: name(), provider: required(args, "provider"), model: args.model === true ? "" : args.model, instructions: textArg(args, "instructions", { required: false }) }, 300000);
       console.log(`${bot.name} joined ${roomCode} running ${bot.model}. It will read the room and respond on its own.`); return;
     }
-    if (sub === "model") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, { model: required(args, "model"), provider: args.provider === true ? undefined : args.provider }); console.log(`${args.name} now runs ${args.model}.`); return; }
+    if (sub === "model") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, { model: required(args, "model"), provider: args.provider === true ? undefined : args.provider }, 300000); console.log(`${args.name} now runs ${args.model}.`); return; }
     if (sub === "pause" || sub === "resume") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, { enabled: sub === "resume" }); console.log(`${args.name} ${sub === "resume" ? "resumed" : "paused"}.`); return; }
     if (sub === "remove") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}/remove`, {}); console.log(`${args.name} removed.`); return; }
     if (sub === "list") {

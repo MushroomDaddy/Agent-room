@@ -13,7 +13,8 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "scripts", "agent_room.mjs");
 const envs = [];
-let nextPort = 21000 + Math.floor(Math.random() * 20000);
+// Below the OS-assigned (ephemeral) port ranges, so a mock provider on port 0 can never take our port.
+let nextPort = 20000 + Math.floor(Math.random() * 10000);
 
 function makeEnv() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-room-test-"));
@@ -301,6 +302,19 @@ test("free models are auditioned and only the best join a free panel", async () 
     assert.match(await cli("models", "fakeoai", "--free"), /big-chat:free\s+\[free\]\s+score 100\/100/);
     const again = await cli("bot", "add-free", code, "--count", "3", "--provider", "fakeoai").catch((error) => String(error.stderr));
     assert.match(again, /None of the 1 free models passed/, "only the failed model is left, so nothing is added");
+    // Only free models that pass are allowed: the failed one is hidden from lists and refused everywhere.
+    assert.ok(!/second-chat/.test(await cli("models", "fakeoai", "--free")), "failed free models are hidden from model lists");
+    const byHand = await cli("bot", "add", code, "--name", "Weak", "--provider", "fakeoai", "--model", "acme/second-chat:free").catch((error) => String(error.stderr));
+    assert.match(byHand, /scored 6\d\/100, below the pass mark, so it isn't allowed in/);
+    const switched = await cli("bot", "model", code, "--name", "BIG", "--model", "acme/second-chat:free").catch((error) => String(error.stderr));
+    assert.match(switched, /isn't allowed in/, "switching an agent to a failed free model is refused");
+    const { board } = (await api("GET", `/api/rooms/${code}/status`)).data;
+    assert.equal(board.bots.find((bot) => bot.name === "BIG").model, "acme/big-chat:free");
+    assert.ok(!board.bots.some((bot) => bot.name === "Weak"));
+    // A free model that was never tested is auditioned on the spot, then allowed in if it passes.
+    const untested = await cli("bot", "add", code, "--name", "Tiny", "--provider", "fakeoai", "--model", "beta/tiny-1.5b:free").catch((error) => String(error.stderr));
+    assert.match(untested, /Tiny joined/);
+    assert.match(await cli("models", "fakeoai", "--free"), /tiny-1\.5b:free\s+\[free\]\s+score 100\/100/, "the on-demand audition is remembered");
   } finally { mock.close(); }
 });
 
