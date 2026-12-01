@@ -55,7 +55,15 @@ function startMockProvider(behaviour) {
     let raw = ""; for await (const chunk of req) raw += chunk;
     const send = (status, value) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
     const body = raw ? JSON.parse(raw) : {};
-    if (req.method === "GET") return send(200, { data: [{ id: "model-a" }, { id: "model-b" }] });
+    if (req.method === "GET") return send(200, { data: [
+      { id: "model-a" }, { id: "model-b" },
+      { id: "acme/big-chat:free", context_length: 1000000, pricing: { prompt: "0", completion: "0" }, architecture: { output_modalities: ["text"] } },
+      { id: "acme/second-chat:free", context_length: 500000, pricing: { prompt: "0", completion: "0" } },
+      { id: "beta/thinker-70b:free", context_length: 200000, pricing: { prompt: "0", completion: "0" } },
+      { id: "beta/tiny-1.5b:free", context_length: 900000, pricing: { prompt: "0", completion: "0" } },
+      { id: "gamma/music-gen", context_length: 2000000, pricing: { prompt: "0", completion: "0" }, architecture: { output_modalities: ["audio", "text"] } },
+      { id: "delta/paid-model", context_length: 3000000, pricing: { prompt: "0.000001", completion: "0.000002" } },
+    ] });
     if (req.url === "/v1/messages") {
       requests.push({ kind: "anthropic", headers: req.headers, body });
       const result = behaviour("anthropic", body, requests);
@@ -255,6 +263,27 @@ test("long meetings keep earlier key points in the API agents' memory", async ()
     const record = prompt.slice(prompt.indexOf("Meeting record"), prompt.indexOf("Transcript (most recent"));
     assert.match(record, /KEY-FINDING: the app has no tests/, "early finding is remembered");
     assert.ok(!/filler 0/.test(record), "routine chat is not part of the record");
+  } finally { mock.close(); }
+});
+
+test("free models are listed and a varied free panel can be added in one step", async () => {
+  const mock = await startMockProvider(() => ({ actions: [] }));
+  try {
+    const { cli, api, create } = makeEnv();
+    await cli("provider", "set", "fakeoai", "--base-url", mock.url, "--key", "k");
+    const free = await cli("models", "fakeoai", "--free");
+    assert.match(free, /acme\/big-chat:free\s+\[free\]/);
+    assert.ok(!/paid-model/.test(free), "paid models are filtered out");
+    const code = await create("--protocol", "chat");
+    await api("POST", `/api/rooms/${code}/bots/control`, { paused: true });
+    const added = await cli("bot", "add-free", code, "--count", "3", "--provider", "fakeoai");
+    // One per company first (acme, beta), then fill; never the music model, tiny model or paid model.
+    assert.match(added, /BIG: acme\/big-chat:free/);
+    assert.match(added, /Thinker: beta\/thinker-70b:free/);
+    assert.match(added, /Second: acme\/second-chat:free/);
+    assert.ok(!/music-gen|tiny-1\.5b|paid-model/.test(added));
+    const again = await cli("bot", "add-free", code, "--count", "3", "--provider", "fakeoai").catch((error) => String(error.stderr));
+    assert.match(again, /No free models are available/, "models already in the room are not added twice");
   } finally { mock.close(); }
 });
 

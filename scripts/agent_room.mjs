@@ -610,7 +610,11 @@ async function route(request, response) {
   if (parts[0] === "api" && parts[1] === "providers") {
     if (request.method === "GET" && parts.length === 2) { json(response, 200, { providers: providerList() }); return; }
     if (request.method === "GET" && parts[3] === "models") {
-      try { json(response, 200, { models: await listModels(parts[2]) }); }
+      try {
+        const details = await listModelDetails(parts[2]);
+        const shown = url.searchParams.get("free") ? details.filter((model) => model.free) : details;
+        json(response, 200, { models: shown.map((model) => model.id), details: shown });
+      }
       catch (error) { json(response, error.status === 404 ? 404 : 502, { error: error.message }); }
       return;
     }
@@ -815,6 +819,11 @@ async function route(request, response) {
   }
 
   if (parts[3] === "bots") {
+    if (parts[4] === "add-free") {
+      body.provider = String(body.provider || "openrouter");
+      body.details = await listModelDetails(body.provider);
+      state = loadState(); room = state.rooms[code]; normalizeRoom(room);
+    }
     const result = await botRoute(room, parts.slice(4), body);
     saveState(state); notify(code);
     json(response, 200, { ...result, board: boardOf(room) }); return;
@@ -963,11 +972,58 @@ async function providerFetchOnce(provider, endpoint, options = {}, timeout = 240
   } finally { clearTimeout(timer); }
 }
 
-async function listModels(id) {
+// Model list with a "free" flag: OpenRouter marks free models with ":free" and $0 pricing;
+// local providers (Ollama, LM Studio) are always free.
+async function listModelDetails(id) {
   const provider = resolveProvider(id);
   const data = await providerFetch(provider, provider.kind === "anthropic" ? "/v1/models?limit=100" : "/models", { method: "GET" }, 20000);
-  const models = (data.data || data.models || []).map((model) => model.id || model.name).filter(Boolean);
-  return [...new Set(models)].sort();
+  const local = provider.needs_key === false;
+  const seen = new Set();
+  return (data.data || data.models || []).map((model) => {
+    const modelId = model.id || model.name;
+    const pricing = model.pricing || {};
+    const zeroPriced = pricing.prompt !== undefined && Number(pricing.prompt) === 0 && Number(pricing.completion) === 0;
+    const outputs = model.architecture?.output_modalities;
+    return {
+      id: modelId, name: model.name || model.display_name || modelId,
+      free: local || isFreeModel(modelId) || zeroPriced,
+      context: model.context_length || model.max_input_tokens || null,
+      // Chat models only: skip models that generate audio, images or video (e.g. music models).
+      text: !Array.isArray(outputs) || (outputs.includes("text") && !outputs.some((kind) => ["audio", "image", "video"].includes(kind))),
+    };
+  }).filter((model) => model.id && !seen.has(model.id) && seen.add(model.id))
+    .sort((a, b) => (b.free - a.free) || a.id.localeCompare(b.id));
+}
+
+async function listModels(id) {
+  return (await listModelDetails(id)).map((model) => model.id);
+}
+
+// Pick a varied panel of free models: one per company first (largest context first), then fill.
+function pickFreePanel(details, count, exclude) {
+  // Skip routers and very small models (under ~4B parameters struggle with debate and the reply format).
+  const tiny = (id) => { const size = String(id).toLowerCase().match(/(?:^|[-_/])(\d+(?:\.\d+)?)b(?:$|[-_:])/); return size ? Number(size[1]) < 4 : false; };
+  const candidates = details.filter((model) => model.free && model.text && !tiny(model.id) && !exclude.has(model.id) && !/(^|\/)(auto|router|free)(:|$)/i.test(model.id) && !/lyria|tts|whisper|embed|moderation|guard/i.test(model.id))
+    .sort((a, b) => (b.context || 0) - (a.context || 0));
+  const byVendor = new Map();
+  for (const model of candidates) {
+    const vendor = model.id.includes("/") ? model.id.split("/")[0] : model.id;
+    if (!byVendor.has(vendor)) byVendor.set(vendor, []);
+    byVendor.get(vendor).push(model);
+  }
+  const picked = [];
+  for (let round = 0; picked.length < count && round < 10; round += 1) {
+    for (const models of byVendor.values()) if (models[round] && picked.length < count) picked.push(models[round]);
+  }
+  return picked;
+}
+
+function agentNameFor(modelId, room) {
+  const stem = String(modelId).split("/").pop().replace(/:free$/i, "").split(/[-_.:]/)[0] || "Agent";
+  const base = stem.length <= 3 ? stem.toUpperCase() : stem[0].toUpperCase() + stem.slice(1);
+  let name = base;
+  for (let index = 2; findParticipant(room, name); index += 1) name = `${base} ${index}`;
+  return name;
 }
 
 // Published per-million-token prices (USD) for models we can price automatically.
@@ -1254,6 +1310,20 @@ function removeParticipant(room, name) {
   return true;
 }
 
+function addBot(room, body) {
+  const name = cleanName(body.name, "");
+  if (!name) throw new Refused("Give the agent a name (e.g. ChatGPT, DeepSeek)", 400);
+  if (findParticipant(room, name)) throw new Refused(`${name} is already in this room. Pick another name.`);
+  const provider = resolveProvider(String(body.provider || ""));
+  const model = String(body.model || provider.default_model || "").trim().slice(0, 200);
+  if (!model) throw new Refused(`Choose a model for ${name}`, 400);
+  const bot = { id: crypto.randomUUID().slice(0, 8), name, provider: provider.id, model, instructions: String(body.instructions || "").trim().slice(0, 4000), enabled: true, last_error: "", force_turn: true, turns: 0, web: body.web !== false, tokens_in: 0, tokens_out: 0, cost: 0, unpriced_tokens: 0 };
+  room.bots.push(bot);
+  room.participants.push({ name, role: "agent", api: true, provider: provider.id, model, joined_at: now(), last_seen: now(), last_read_id: 0, color: nextParticipantColor(room), findings: 0, challenges: 0 });
+  addMessage(room, "Room", `${name} joined the meeting (API agent: ${model} via ${provider.label || provider.id}).`, "system");
+  return bot;
+}
+
 async function botRoute(room, parts, body) {
   const [id, verb] = parts;
   if (room.status === "closed") throw new Refused(`Room ${room.code} is closed`);
@@ -1270,19 +1340,15 @@ async function botRoute(room, parts, body) {
     }
     return { ok: true };
   }
-  if (!id || id === "add") {
-    const name = cleanName(body.name, "");
-    if (!name) throw new Refused("Give the agent a name (e.g. ChatGPT, DeepSeek)", 400);
-    if (findParticipant(room, name)) throw new Refused(`${name} is already in this room. Pick another name.`);
-    const provider = resolveProvider(String(body.provider || ""));
-    const model = String(body.model || provider.default_model || "").trim().slice(0, 200);
-    if (!model) throw new Refused(`Choose a model for ${name}`, 400);
-    const bot = { id: crypto.randomUUID().slice(0, 8), name, provider: provider.id, model, instructions: String(body.instructions || "").trim().slice(0, 4000), enabled: true, last_error: "", force_turn: true, turns: 0, web: body.web !== false, tokens_in: 0, tokens_out: 0, cost: 0, unpriced_tokens: 0 };
-    room.bots.push(bot);
-    room.participants.push({ name, role: "agent", api: true, provider: provider.id, model, joined_at: now(), last_seen: now(), last_read_id: 0, color: nextParticipantColor(room), findings: 0, challenges: 0 });
-    addMessage(room, "Room", `${name} joined the meeting (API agent: ${model} via ${provider.label || provider.id}).`, "system");
-    return { bot };
+  if (id === "add-free") {
+    const count = Math.min(8, Math.max(1, Number(body.count) || 4));
+    const exclude = new Set(room.bots.map((bot) => bot.model));
+    const picked = pickFreePanel(body.details || [], count, exclude);
+    if (!picked.length) throw new Refused("No free models are available from this provider right now (or they're all already in the room).");
+    const added = picked.map((model) => addBot(room, { name: agentNameFor(model.id, room), provider: body.provider, model: model.id, instructions: body.instructions, web: body.web }));
+    return { added: added.map((bot) => ({ name: bot.name, model: bot.model })) };
   }
+  if (!id || id === "add") return { bot: addBot(room, body) };
   const bot = room.bots.find((candidate) => candidate.id === id || key(candidate.name) === key(id));
   if (!bot) throw new Refused(`No API agent '${id}' in this room`, 404);
   const participant = findParticipant(room, bot.name);
@@ -1663,7 +1729,7 @@ function viewerApp() {
 
   function markClosed() {
     closed = true;
-    for (const id of ["message", "send", "mode", "phase", "bot-open"]) el(id).disabled = true;
+    for (const id of ["message", "send", "mode", "phase", "bot-open", "bot-free"]) el(id).disabled = true;
     el("bot-form").hidden = true;
   }
 
@@ -1746,7 +1812,7 @@ function viewerApp() {
       const r = await fetch(`/api/providers/${encodeURIComponent(id)}/models`);
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || "Could not list models");
-      modelCache[id] = { list: d.models || [] };
+      modelCache[id] = { list: d.models || [], details: d.details || [] };
     } catch (error) { modelCache[id] = { list: [], error: error.message }; }
     return modelCache[id];
   }
@@ -1761,9 +1827,21 @@ function viewerApp() {
     el("model-options").innerHTML = "";
     el("model-help").textContent = custom ? "Enter the base URL and key, then Save key to load models." : p && p.needs_key && !p.has_key ? `Add your ${p.label} API key to load its models.` : "Loading models…";
     if (!p || custom || (p.needs_key && !p.has_key)) return;
-    const result = await modelsFor(id, true);
-    el("model-options").innerHTML = result.list.map((m) => `<option value="${esc(m)}">`).join("");
-    el("model-help").textContent = result.error ? `Couldn't list models (${result.error}). You can still type a model id.` : `${result.list.length} models available. Click the field to pick one, or type an id.`;
+    await modelsFor(id, true);
+    renderModelOptions();
+  }
+  function renderModelOptions() {
+    const result = modelCache[el("bot-provider").value] || { list: [] };
+    const details = result.details?.length ? result.details : result.list.map((m) => ({ id: m }));
+    const freeCount = details.filter((m) => m.free).length;
+    el("free-row").hidden = !freeCount || freeCount === details.length;
+    const freeOnly = el("free-only").checked && !el("free-row").hidden;
+    const shown = freeOnly ? details.filter((m) => m.free && m.text !== false) : details;
+    const ctx = (n) => n >= 1e6 ? `${Math.round(n / 1e5) / 10}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : n;
+    el("model-options").innerHTML = shown.map((m) => `<option value="${esc(m.id)}" label="${m.free ? "FREE" : ""}${m.free && m.context ? " · " : ""}${m.context ? `${ctx(m.context)} context` : ""}">`).join("");
+    el("model-help").textContent = result.error ? `Couldn't list models (${result.error}). You can still type a model id.`
+      : freeOnly ? `${shown.length} free chat models. Click the field to pick one.`
+      : `${shown.length} models${freeCount ? ` (${freeCount} free, listed first)` : ""}. Click the field to pick one, or type an id.`;
   }
   async function saveKey() {
     let id = el("bot-provider").value;
@@ -1812,6 +1890,24 @@ function viewerApp() {
   el("bot-open").onclick = async () => { el("bot-form").hidden = false; el("bot-name").dataset.auto = "1"; await loadProviders(); await onProviderChange(); };
   el("bot-cancel").onclick = () => { el("bot-form").hidden = true; };
   el("bot-provider").onchange = onProviderChange;
+  el("free-only").onchange = renderModelOptions;
+  el("bot-free").onclick = async () => {
+    await loadProviders();
+    const p = providerById("openrouter");
+    if (!p || !p.has_key) {
+      el("bot-form").hidden = false; el("bot-provider").value = "openrouter"; await onProviderChange();
+      toast("Add your OpenRouter key first (free models still need a free key), then press + Free panel again");
+      return;
+    }
+    const answer = prompt("How many free models should join? (1-8)", "4");
+    const count = Number(answer);
+    if (!answer || !(count >= 1)) return;
+    try {
+      toast("Finding free models…");
+      const d = await botPost("add-free", { count, provider: "openrouter" });
+      toast(`Added ${d.added.map((a) => a.name).join(", ")}`);
+    } catch (error) { toast(error.message); }
+  };
   el("bot-name").oninput = () => { el("bot-name").dataset.auto = "0"; };
   el("save-key").onclick = () => saveKey();
   el("bot-add").onclick = async () => {
@@ -1878,13 +1974,13 @@ function meetingPage(room) {
 <div class="rail-label">Plan</div><div id="plan"></div>
 <div class="rail-label" style="margin-top:22px">Tasks · <span id="task-count">0</span></div><div id="tasks"></div>
 </div>
-<div class="label-row"><div class="rail-label">AI agents (API)</div><button class="mini" id="bot-open" type="button" ${closed}>+ Add</button></div>
+<div class="label-row"><div class="rail-label">AI agents (API)</div><div class="row" style="margin:0"><button class="mini" id="bot-free" type="button" ${closed} title="Add several free OpenRouter models at once">+ Free panel</button><button class="mini" id="bot-open" type="button" ${closed}>+ Add</button></div></div>
 <div id="bot-form" class="card form" hidden>
 <label>Name<input id="bot-name" maxlength="80" placeholder="e.g. ChatGPT"></label>
 <label>Provider<select id="bot-provider"></select></label>
 <div id="custom-row" hidden><label>Provider id<input id="custom-id" placeholder="e.g. together"></label><label>Base URL (OpenAI-compatible)<input id="custom-url" placeholder="https://api.example.com/v1"></label></div>
 <div id="key-row" hidden><label>API key<input id="bot-key" type="password" autocomplete="off" placeholder="Paste the key; it stays on this computer"></label><div class="row" style="margin:0 0 8px"><button class="mini ok" id="save-key" type="button">Save key</button></div></div>
-<label>Model<input id="bot-model" list="model-options" placeholder="Pick or type a model id"><datalist id="model-options"></datalist></label><div class="who" id="model-help" style="margin:-4px 0 8px"></div>
+<label>Model<input id="bot-model" list="model-options" placeholder="Pick or type a model id"><datalist id="model-options"></datalist></label><label id="free-row" hidden style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="free-only" style="width:auto;height:auto;margin:0"> Free models only</label><div class="who" id="model-help" style="margin:-4px 0 8px"></div>
 <label>Instructions (optional)<textarea id="bot-instructions" rows="2" maxlength="4000" placeholder="e.g. Be the skeptic. Focus on security risks."></textarea></label>
 <div class="row"><button class="mini ok" id="bot-add" type="button">Add agent</button><button class="mini" id="bot-cancel" type="button">Cancel</button></div>
 </div>
@@ -2165,7 +2261,7 @@ Setup:    start | stop | guide | create --title T [--objective O] [--name N] [--
 Meeting:  join | listen | send | status | board | transcript | invite | open | leave | close
 Protocol: finding | challenge | propose | vote | task add|claim|done|review|list | phase
 Apps:     mcp (MCP server for Claude Desktop, Cursor, VS Code...) | mcp-config (setup instructions)
-AI (API): providers | provider set|remove | models PROVIDER | bot add|model|pause|resume|remove|list|price|web|budget
+AI (API): providers | provider set|remove | models PROVIDER [--free] | bot add|add-free|model|pause|resume|remove|list|price|web|budget
           model ROOM --name N --model M   (label the model a terminal agent is running)
 
 Run \`agent-room guide\` for the full participant guide.`;
@@ -2368,9 +2464,9 @@ async function main() {
   }
   if (command === "models") {
     const id = String(args._[0] || "");
-    if (!id) throw new Error("Usage: agent-room models PROVIDER");
-    const { models } = await api("GET", `/api/providers/${encodeURIComponent(id)}/models`, undefined, 25000);
-    console.log(models.join("\n") || "The provider returned no models.");
+    if (!id) throw new Error("Usage: agent-room models PROVIDER [--free]");
+    const { details } = await api("GET", `/api/providers/${encodeURIComponent(id)}/models${args.free ? "?free=1" : ""}`, undefined, 25000);
+    console.log(details.map((m) => `${m.id}${m.free ? "  [free]" : ""}${m.context ? `  ${m.context} ctx` : ""}`).join("\n") || (args.free ? "No free models from this provider." : "The provider returned no models."));
     return;
   }
 
@@ -2380,6 +2476,10 @@ async function main() {
 
   if (command === "bot") {
     const name = () => required(args, "name");
+    if (sub === "add-free") {
+      const { added } = await api("POST", `/api/rooms/${roomCode}/bots/add-free`, { count: Number(args.count || 4), provider: args.provider === true ? undefined : args.provider, instructions: textArg(args, "instructions", { required: false }) }, 60000);
+      console.log(`Added ${added.length} free model${added.length === 1 ? "" : "s"}:\n${added.map((a) => `  ${a.name}: ${a.model}`).join("\n")}`); return;
+    }
     if (sub === "add") {
       const { bot } = await api("POST", `/api/rooms/${roomCode}/bots/add`, { name: name(), provider: required(args, "provider"), model: args.model === true ? "" : args.model, instructions: textArg(args, "instructions", { required: false }) });
       console.log(`${bot.name} joined ${roomCode} running ${bot.model}. It will read the room and respond on its own.`); return;
