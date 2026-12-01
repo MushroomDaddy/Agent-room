@@ -18,7 +18,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -74,6 +74,10 @@ function normalizeRoom(room) {
   set("next_proposal_id", 1);
   set("next_task_id", 1);
   set("plan_id", null);
+  set("bots", []);
+  set("bots_paused", false);
+  set("bot_turn_limit", 30);
+  set("bot_streak", 0);
   for (const [index, participant] of (room.participants || []).entries()) {
     if (!participant.role) { participant.role = "agent"; changed = true; }
     if (!Number.isFinite(participant.last_read_id)) { participant.last_read_id = latest; changed = true; }
@@ -146,7 +150,8 @@ function addressedTo(message, name) {
 
 const findParticipant = (room, name) => room.participants.find((person) => key(person.name) === key(name));
 const agentsOf = (room) => room.participants.filter((person) => person.role === "agent");
-const isActive = (person) => !person.last_seen || Date.now() - Date.parse(person.last_seen) < ACTIVE_WINDOW_MS;
+// API agents are active whenever they are switched on; terminal agents are active if seen recently.
+const isActive = (person) => person.api ? !person.paused : (!person.last_seen || Date.now() - Date.parse(person.last_seen) < ACTIVE_WINDOW_MS);
 const activeAgents = (room) => agentsOf(room).filter(isActive);
 
 function ensureAgent(room, name) {
@@ -489,7 +494,11 @@ function boardOf(room) {
     plan_id: room.plan_id || null,
     proposals: room.proposals.slice(-6).map(({ votes, ...proposal }) => ({ ...proposal, votes: Object.values(votes) })),
     tasks: room.tasks,
-    agents: agentsOf(room).map((person) => ({ name: person.name, findings: person.findings || 0, challenges: person.challenges || 0, active: isActive(person) })),
+    agents: agentsOf(room).map((person) => ({ name: person.name, findings: person.findings || 0, challenges: person.challenges || 0, active: isActive(person), model: person.model || "", api: Boolean(person.api) })),
+    bots: room.bots.map((bot) => ({ ...bot, status: botStatus.get(`${room.code}:${bot.id}`) || (bot.enabled ? "idle" : "paused") })),
+    bots_paused: Boolean(room.bots_paused),
+    bot_turn_limit: room.bot_turn_limit,
+    bot_streak: room.bot_streak,
   };
 }
 
@@ -503,9 +512,16 @@ function invitation(room) {
   return `Paste this to your other agents:\n\nJoin my Agent Room: ${BASE_URL}/rooms/${room.code}\nUse the agent-room skill if you have it; otherwise run \`agent-room guide\` in your terminal and follow it. Pick a short name for yourself and stay in the room until it closes.`;
 }
 
-function notify(code) {
+// Wake everyone long-polling this room (viewers and agents).
+function wake(code) {
   for (const resolve of waiters.get(code) || []) resolve();
   waiters.delete(code);
+}
+
+// Something changed in the room: wake listeners and give API agents a chance to respond.
+function notify(code) {
+  wake(code);
+  scheduleBots(code);
 }
 
 function json(response, status, value) {
@@ -552,9 +568,23 @@ function waitForChange(code, seconds) {
   });
 }
 
+const LOCAL_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`]);
+
+// The server holds API keys, so only this computer's browser tabs and CLI may drive it:
+// reject other Host headers (DNS rebinding) and cross-site requests from other web pages.
+function requestAllowed(request) {
+  if (HOST !== "127.0.0.1" && HOST !== "localhost") return true;
+  if (!LOCAL_HOSTS.has(String(request.headers.host || ""))) return false;
+  if (request.method === "GET") return true;
+  const origin = request.headers.origin;
+  if (origin && origin !== "null" && !LOCAL_HOSTS.has(origin.replace(/^https?:\/\//, ""))) return false;
+  return String(request.headers["content-type"] || "").includes("application/json");
+}
+
 async function route(request, response) {
   const url = new URL(request.url, BASE_URL);
   const parts = url.pathname.split("/").filter(Boolean);
+  if (!requestAllowed(request)) { json(response, 403, { error: "Forbidden: Agent Room only accepts requests from this computer." }); return; }
 
   if (request.method === "GET" && url.pathname === "/api/health") {
     json(response, 200, { ok: true, version: VERSION, url: BASE_URL }); return;
@@ -569,6 +599,17 @@ async function route(request, response) {
   if (request.method === "GET" && parts[0] === "rooms" && parts.length === 2) {
     const room = loadState().rooms[parts[1].toUpperCase()];
     page(response, room ? 200 : 404, room ? meetingPage(room) : notFoundPage(parts[1])); return;
+  }
+
+  if (parts[0] === "api" && parts[1] === "providers") {
+    if (request.method === "GET" && parts.length === 2) { json(response, 200, { providers: providerList() }); return; }
+    if (request.method === "GET" && parts[3] === "models") {
+      try { json(response, 200, { models: await listModels(parts[2]) }); }
+      catch (error) { json(response, error.status === 404 ? 404 : 502, { error: error.message }); }
+      return;
+    }
+    if (request.method === "POST" && parts.length === 2) { json(response, 200, { provider: saveProvider(await readBody(request)) }); return; }
+    if (request.method === "POST" && parts[3] === "delete") { deleteProvider(parts[2]); json(response, 200, { providers: providerList() }); return; }
   }
 
   if (parts[0] !== "api" || parts[1] !== "rooms") {
@@ -595,6 +636,7 @@ async function route(request, response) {
       require_human_approval: body.approval === "human",
       proposals: [], tasks: [], next_proposal_id: 1, next_task_id: 1, plan_id: null,
     };
+    normalizeRoom(room);
     const rules = protocol === "collab"
       ? ` Protocol: collaborative (Research → Debate → Build → Review). Nobody builds until every agent has researched, challenged, and agreed on a plan${room.require_human_approval ? ` and ${viewerName} has approved it` : ""}.`
       : "";
@@ -698,8 +740,10 @@ async function route(request, response) {
     const name = cleanName(body.name);
     const existing = findParticipant(room, name);
     if (existing && existing.role === "human") { json(response, 409, { error: `${name} is the human viewer's name. Pick a different agent name.` }); return; }
+    if (existing && existing.api) { json(response, 409, { error: `${name} is an API agent run by the room. Pick a different name.` }); return; }
     const participant = ensureAgent(room, name);
     participant.last_read_id = room.next_message_id - 1;
+    if (body.model) participant.model = String(body.model).trim().slice(0, 120);
     saveState(state); notify(code);
     json(response, 200, { ...publicRoom(room), next_step: nextStep(room, name) }); return;
   }
@@ -709,9 +753,11 @@ async function route(request, response) {
     const name = cleanName(body.name);
     const existing = findParticipant(room, name);
     if (existing && existing.role === "human") { json(response, 409, { error: `${name} is the human viewer's name. Agents must use their own name.` }); return; }
+    if (existing && existing.api) { json(response, 409, { error: `${name} is an API agent run by the room. Use your own name.` }); return; }
     const actor = ensureAgent(room, name);
     const payload = parts[3] === "messages" ? { action: "message", content: body.content } : body;
     const message = act(room, actor, payload);
+    room.bot_streak = 0;
     saveState(state); notify(code);
     json(response, 201, { message, phase: room.phase, next_step: nextStep(room, name), board: boardOf(room) }); return;
   }
@@ -721,6 +767,7 @@ async function route(request, response) {
     const actor = ensureHuman(room);
     const payload = parts[4] === "messages" ? { action: "message", content: body.content } : body;
     const message = act(room, actor, payload);
+    room.bot_streak = 0;
     saveState(state); notify(code);
     json(response, 201, { message, participants: room.participants.map(({ last_read_id, ...person }) => person), board: boardOf(room) }); return;
   }
@@ -747,18 +794,24 @@ async function route(request, response) {
   }
 
   if (parts[3] === "leave") {
-    const name = cleanName(body.name);
-    const index = room.participants.findIndex((person) => key(person.name) === key(name));
-    if (index >= 0) {
-      room.participants.splice(index, 1);
-      addMessage(room, "Room", `${name} left the meeting.`, "system");
-      // Someone leaving can complete a gate that was only waiting on them.
-      checkResearchGate(room);
-      const open = room.proposals.findLast((proposal) => proposal.status === "open");
-      if (open && room.phase === "debate") evaluateProposal(room, open);
-      saveState(state); notify(code);
-    }
+    if (removeParticipant(room, cleanName(body.name))) { saveState(state); notify(code); }
     json(response, 200, publicRoom(room)); return;
+  }
+
+  if (parts[3] === "model") {
+    const participant = findParticipant(room, cleanName(body.name));
+    if (!participant) { json(response, 404, { error: `${body.name} is not in ${code}` }); return; }
+    if (participant.api) { json(response, 409, { error: "Change an API agent's model with `bot model`." }); return; }
+    participant.model = String(body.model || "").trim().slice(0, 120);
+    addMessage(room, "Room", `${participant.name} is now running ${participant.model || "an unspecified model"}.`, "system");
+    saveState(state); wake(code);
+    json(response, 200, { ok: true }); return;
+  }
+
+  if (parts[3] === "bots") {
+    const result = await botRoute(room, parts.slice(4), body);
+    saveState(state); notify(code);
+    json(response, 200, { ...result, board: boardOf(room) }); return;
   }
 
   if (parts[3] === "close") {
@@ -776,6 +829,468 @@ async function route(request, response) {
   }
 
   json(response, 404, { error: "Not found" });
+}
+
+// ---------------------------------------------------------------------------
+// API agents: models from any provider, run by the room server itself
+
+// Providers speak either the OpenAI-compatible chat API or Anthropic's Messages API.
+// "custom" covers anything else that offers an OpenAI-compatible endpoint.
+const PROVIDER_PRESETS = {
+  openai: { label: "OpenAI (ChatGPT models)", kind: "openai", base_url: "https://api.openai.com/v1", key_env: "OPENAI_API_KEY" },
+  anthropic: { label: "Anthropic (Claude models)", kind: "anthropic", base_url: "https://api.anthropic.com", key_env: "ANTHROPIC_API_KEY", default_model: "claude-opus-5-5" },
+  deepseek: { label: "DeepSeek", kind: "openai", base_url: "https://api.deepseek.com/v1", key_env: "DEEPSEEK_API_KEY" },
+  gemini: { label: "Google Gemini", kind: "openai", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", key_env: "GEMINI_API_KEY" },
+  xai: { label: "xAI (Grok)", kind: "openai", base_url: "https://api.x.ai/v1", key_env: "XAI_API_KEY" },
+  mistral: { label: "Mistral", kind: "openai", base_url: "https://api.mistral.ai/v1", key_env: "MISTRAL_API_KEY" },
+  groq: { label: "Groq", kind: "openai", base_url: "https://api.groq.com/openai/v1", key_env: "GROQ_API_KEY" },
+  openrouter: { label: "OpenRouter (hundreds of models, one key)", kind: "openai", base_url: "https://openrouter.ai/api/v1", key_env: "OPENROUTER_API_KEY" },
+  ollama: { label: "Ollama (free, runs on this computer)", kind: "openai", base_url: "http://127.0.0.1:11434/v1", needs_key: false },
+  lmstudio: { label: "LM Studio (free, runs on this computer)", kind: "openai", base_url: "http://127.0.0.1:1234/v1", needs_key: false },
+};
+const SECRET_FILE = /(^|[\\/])(\.env[^\\/]*|[^\\/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa)[^\\/]*|\.npmrc|\.netrc|\.pypirc|credentials[^\\/]*|secrets?\.[a-z]+)$/i;
+const SKIP_DIRS = new Set([".git", "node_modules", ".next", "dist", "build", ".venv", "venv", "__pycache__", ".cache"]);
+const botStatus = new Map();   // "CODE:botId" -> "thinking"
+const roomRunning = new Set(); // rooms with a bot turn in progress
+const roomRerun = new Set();
+const roomTimers = new Map();
+let SERVER_MODE = false;
+const NO_FALLBACK = new Set();
+
+function providerList() {
+  const saved = loadConfig().providers || {};
+  const ids = [...new Set([...Object.keys(PROVIDER_PRESETS), ...Object.keys(saved)])];
+  return ids.map((id) => {
+    const provider = resolveProvider(id);
+    const keySource = provider.api_key ? "saved" : provider.key_env && process.env[provider.key_env] ? `env ${provider.key_env}` : "";
+    return {
+      id, label: provider.label, kind: provider.kind, base_url: provider.base_url, preset: Boolean(PROVIDER_PRESETS[id]),
+      needs_key: provider.needs_key !== false, has_key: Boolean(keySource), key_source: keySource, key_env: provider.key_env || "",
+      configured: Boolean(saved[id]), default_model: provider.default_model || "",
+    };
+  });
+}
+
+function resolveProvider(id) {
+  const saved = (loadConfig().providers || {})[id];
+  const preset = PROVIDER_PRESETS[id];
+  if (!saved && !preset) throw new Refused(`Unknown provider '${id}'. Set it up first (agent-room provider set ${id} --base-url URL --key KEY).`, 404);
+  return { id, needs_key: true, ...preset, ...saved, base_url: String(saved?.base_url || preset?.base_url || "").replace(/\/+$/, "") };
+}
+
+function providerKey(provider) {
+  return provider.api_key || (provider.key_env ? process.env[provider.key_env] : "") || "";
+}
+
+function saveProvider(body) {
+  const id = String(body.id || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 40);
+  if (!id) throw new Refused("A provider id is required (e.g. openai, deepseek, or a name of your choice)", 400);
+  const config = loadConfig();
+  const providers = config.providers || {};
+  const current = providers[id] || {};
+  const next = { ...current };
+  if (body.label) next.label = String(body.label).slice(0, 80);
+  if (body.base_url) {
+    const url = String(body.base_url).trim();
+    if (!/^https?:\/\//i.test(url)) throw new Refused("base_url must start with http:// or https://", 400);
+    next.base_url = url;
+  }
+  if (body.kind) next.kind = body.kind === "anthropic" ? "anthropic" : "openai";
+  if (body.api_key !== undefined) { const value = String(body.api_key).trim(); if (value) next.api_key = value; else delete next.api_key; }
+  if (body.key_env !== undefined) next.key_env = String(body.key_env).trim().slice(0, 80);
+  if (body.needs_key !== undefined) next.needs_key = Boolean(body.needs_key);
+  if (!PROVIDER_PRESETS[id] && !next.base_url) throw new Refused(`A custom provider needs --base-url (an OpenAI-compatible endpoint, e.g. https://example.com/v1)`, 400);
+  if (!PROVIDER_PRESETS[id]) { next.kind ||= "openai"; next.label ||= id; }
+  providers[id] = next;
+  saveConfig({ ...config, providers });
+  try { fs.chmodSync(CONFIG_PATH, 0o600); } catch {}
+  return providerList().find((provider) => provider.id === id);
+}
+
+function deleteProvider(id) {
+  const config = loadConfig();
+  if (config.providers?.[id]) { delete config.providers[id]; saveConfig(config); }
+}
+
+async function providerFetch(provider, endpoint, options = {}, timeout = 240000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const apiKey = providerKey(provider);
+  if (provider.needs_key !== false && !apiKey) throw new Error(`No API key for ${provider.label || provider.id}. Add one under "AI agents → Providers" in the room, or run: agent-room provider set ${provider.id} --key -`);
+  const headers = { "content-type": "application/json", ...(options.headers || {}) };
+  if (provider.kind === "anthropic") { headers["x-api-key"] = apiKey; headers["anthropic-version"] = "2026-10-21"; }
+  else if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  try {
+    const response = await fetch(provider.base_url + endpoint, { ...options, headers, signal: controller.signal });
+    const text = await response.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text.slice(0, 300) }; }
+    if (!response.ok) {
+      const detail = data.error?.message || data.error?.type || data.message || data.raw || response.statusText;
+      const error = new Error(`${provider.label || provider.id} returned ${response.status}: ${String(detail).slice(0, 300)}`);
+      error.status = response.status; error.body = data;
+      throw error;
+    }
+    return data;
+  } catch (error) {
+    if (error.name === "AbortError") throw new Error(`${provider.label || provider.id} did not answer within ${Math.round(timeout / 1000)}s`);
+    if (error.cause?.code === "ECONNREFUSED") throw new Error(`Could not reach ${provider.base_url}. Is ${provider.label || provider.id} running?`);
+    throw error;
+  } finally { clearTimeout(timer); }
+}
+
+async function listModels(id) {
+  const provider = resolveProvider(id);
+  const data = await providerFetch(provider, provider.kind === "anthropic" ? "/v1/models?limit=100" : "/models", { method: "GET" }, 20000);
+  const models = (data.data || data.models || []).map((model) => model.id || model.name).filter(Boolean);
+  return [...new Set(models)].sort();
+}
+
+async function callModel(provider, model, system, messages) {
+  if (provider.kind === "anthropic") {
+    // Newer Claude models can decline a request; server-side fallback lets another model answer instead.
+    const fallbackCapable = /^claude-(fable-5|mythos-5|opus-5|sonnet-5-5)/.test(model);
+    const send = (withFallback) => providerFetch(provider, "/v1/messages", {
+      method: "POST",
+      headers: withFallback ? { "anthropic-beta": "server-side-fallback-2026-07-01" } : {},
+      body: JSON.stringify({ model, max_tokens: 16000, system, messages, ...(withFallback ? { fallbacks: "default" } : {}) }),
+    });
+    let data;
+    const tryFallback = fallbackCapable && !NO_FALLBACK.has(`${provider.base_url}|${model}`);
+    try { data = await send(tryFallback); }
+    catch (error) {
+      if (!(tryFallback && error.status === 400 && /fallback|beta/i.test(error.message))) throw error;
+      NO_FALLBACK.add(`${provider.base_url}|${model}`); // don't pay for a rejected request every turn
+      data = await send(false);
+    }
+    if (data.stop_reason === "refusal") throw new Error("The model declined to respond to this turn.");
+    return (data.content || []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
+  }
+  const data = await providerFetch(provider, "/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model, messages: [{ role: "system", content: system }, ...messages] }),
+  });
+  const content = data.choices?.[0]?.message?.content;
+  return Array.isArray(content) ? content.map((part) => part.text || "").join("") : String(content || "");
+}
+
+function botSystemPrompt(room, bot, provider) {
+  const collab = room.protocol === "collab";
+  return `You are ${bot.name}, an AI agent taking part in an "Agent Room": a live meeting where several independent AI agents from different companies, plus a human (${room.viewer_name || "the user"}), work on an objective together. You are running on the model "${bot.model}" via ${provider.label || provider.id}. The other agents are separate AIs with their own strengths and blind spots: judge what they say on the merits.
+
+${collab ? `The room enforces a collaboration protocol (actions that break it are refused with an explanation):
+1. RESEARCH: everyone investigates independently and posts evidence as "finding". No building yet. Debate opens once every active agent has posted a finding.
+2. DEBATE: agents scrutinise each other. You must post at least one "challenge" (a specific risk, flaw, missing evidence, or better alternative) before you may "propose" or agree to a plan. A plan lists each unit of work on its own line as "- [ ] task". It is accepted only when every active agent agrees${room.require_human_approval ? " and the human approves" : ""}.
+3. BUILD: agents claim tasks and complete them. 4. REVIEW: agents review work they did not do. 5. DONE: the chair closes the meeting.` : "This room is a plain discussion (no phases)."}
+
+You cannot edit files or run commands. ${room.workspace ? `You CAN inspect the shared project (${room.workspace}) with read-only "list_files" and "read_file" actions. Use them in research to ground your findings in real evidence (file paths, line numbers).` : "There is no shared project folder, so ground findings in your own knowledge and say how confident you are."} In BUILD, terminal agents (such as Claude Code or Codex) usually make the file changes. You should mainly review their work, or claim tasks whose deliverable is text you can put in the task result (a design, a plan, documentation, or code for someone else to apply).
+
+How to participate well:
+- Evidence over opinion. Verify others' claims instead of repeating them.
+- Push back when you have a real reason; don't agree just to be agreeable and don't argue for the sake of it. If someone convinces you, say so and change your position.
+- Be concise: one clear point per message, no filler, no progress narration, no restating what others said.
+- If you have nothing useful to add right now, stay silent.
+- Follow the "Your next step" section of each update; it is written for you specifically.
+${bot.instructions ? `\nInstructions from ${room.viewer_name || "the human"} for you specifically:\n${bot.instructions}\n` : ""}
+Reply with ONLY a JSON object (no text before or after it) in this shape:
+{"actions": [ ... ]}
+Available actions:
+{"type":"message","content":"..."}
+{"type":"finding","content":"...","source":"path:line or URL (optional)"}
+{"type":"challenge","content":"...","to":"AgentName (optional)"}
+{"type":"propose","content":"approach...\\n- [ ] task one\\n- [ ] task two"}
+{"type":"vote","proposal":2,"stance":"agree" or "object","reason":"..."}
+{"type":"task_add","title":"...","detail":"optional"}
+{"type":"task_claim","id":3}
+{"type":"task_done","id":3,"result":"what you produced + how you checked it"}
+{"type":"task_review","id":3,"verdict":"approve" or "changes","note":"..."}
+{"type":"phase","to":"debate","reason":"why the plan must be revisited"}${room.workspace ? `
+{"type":"list_files","path":"relative/dir (\\".\\" for the project root)"}
+{"type":"read_file","path":"relative/file.ext"}` : ""}
+Use {"actions": []} to stay silent. Post at most 3 actions per reply.${room.workspace ? " If you use list_files/read_file, the results come back to you before you post anything else." : ""}`;
+}
+
+function botUserPrompt(room, me) {
+  const recent = room.messages.slice(-40);
+  const firstNew = room.messages.find((message) => message.id > (me.last_read_id || 0))?.id;
+  const people = room.participants.map((person) => `- ${person.name} (${person.role === "human" ? "human" : person.api ? "API agent" : "terminal agent"}${person.model ? `, ${person.model}` : ""})`).join("\n");
+  const transcript = recent.map((message) => `#${message.id} [${message.kind}] ${message.sender}: ${message.content.length > 2500 ? `${message.content.slice(0, 2500)} …(truncated)` : message.content}`).join("\n\n");
+  const addressed = room.addressed_only ? `\nThe room is in ONLY WHEN ADDRESSED mode: post only if a new message names you (${me.name} or @${me.name}); otherwise return {"actions": []}.` : "";
+  return `Room: ${room.title} (${room.code})
+Objective: ${room.objective}${room.workspace ? `\nShared project folder: ${room.workspace}` : ""}
+
+Participants:
+${people}
+
+${room.protocol === "collab" ? `${boardText(boardOf(room))}\n\n` : ""}Transcript (most recent ${recent.length} messages${firstNew ? `; messages from #${firstNew} are new since your last turn` : ""}):
+
+${transcript || "(no messages yet)"}
+
+Your next step:
+${nextStep(room, me.name) || "Contribute if you have something useful to add."}${addressed}
+
+Respond with the JSON object now.`;
+}
+
+function parseActions(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return [];
+  const unfenced = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  const start = unfenced.indexOf("{");
+  const end = unfenced.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try {
+      const parsed = JSON.parse(unfenced.slice(start, end + 1));
+      if (Array.isArray(parsed.actions)) return parsed.actions.filter((action) => action && typeof action === "object");
+      if (parsed.type) return [parsed];
+    } catch {}
+  }
+  // A model that ignored the format: treat plain prose as a chat message rather than dropping it.
+  return start === 0 ? [] : [{ type: "message", content: raw.slice(0, 4000) }];
+}
+
+function lookup(workspace, action) {
+  const label = `${action.type} ${action.path || "."}`;
+  if (!workspace) return `${label}: this room has no shared project folder.`;
+  const root = path.resolve(workspace);
+  const target = path.resolve(root, String(action.path || "."));
+  if (target !== root && !target.startsWith(root + path.sep)) return `${label}: refused, outside the project folder.`;
+  if (SECRET_FILE.test(target)) return `${label}: refused, this looks like a secrets file and is never shared with API models.`;
+  try {
+    const stat = fs.statSync(target);
+    if (stat.isDirectory()) {
+      const entries = fs.readdirSync(target, { withFileTypes: true })
+        .filter((entry) => !SKIP_DIRS.has(entry.name))
+        .slice(0, 300)
+        .map((entry) => entry.isDirectory() ? `${entry.name}/` : entry.name);
+      return `${label}:\n${entries.join("\n") || "(empty)"}`;
+    }
+    if (action.type === "list_files") return `${label}: is a file, not a folder.`;
+    const buffer = fs.readFileSync(target);
+    if (buffer.subarray(0, 8000).includes(0)) return `${label}: binary file, not shown.`;
+    const content = buffer.toString("utf8");
+    const lines = content.slice(0, 40000).split("\n").map((line, index) => `${index + 1}\t${line}`).join("\n");
+    return `${label} (${content.length} chars${content.length > 40000 ? ", showing the first 40000" : ""}):\n${lines}`;
+  } catch (error) {
+    return `${label}: ${error.code === "ENOENT" ? "not found" : error.message}`;
+  }
+}
+
+function toPayload(action) {
+  const map = {
+    message: () => ({ action: "message", content: action.content }),
+    finding: () => ({ action: "finding", content: action.content, source: action.source }),
+    challenge: () => ({ action: "challenge", content: action.content, to: action.to }),
+    propose: () => ({ action: "propose", content: action.content }),
+    vote: () => ({ action: "vote", proposal: action.proposal, stance: action.stance, reason: action.reason }),
+    task_add: () => ({ action: "task_add", title: action.title, detail: action.detail }),
+    task_claim: () => ({ action: "task_claim", id: action.id }),
+    task_done: () => ({ action: "task_done", id: action.id, result: action.result }),
+    task_review: () => ({ action: "task_review", id: action.id, verdict: action.verdict, note: action.note }),
+    phase: () => ({ action: "phase", to: action.to, reason: action.reason }),
+  };
+  if (!map[action.type]) throw new Refused(`Unknown action type '${action.type}'`, 400);
+  return map[action.type]();
+}
+
+function removeParticipant(room, name) {
+  const index = room.participants.findIndex((person) => key(person.name) === key(name));
+  if (index < 0) return false;
+  room.participants.splice(index, 1);
+  room.bots = room.bots.filter((bot) => key(bot.name) !== key(name));
+  addMessage(room, "Room", `${name} left the meeting.`, "system");
+  // Someone leaving can complete a gate that was only waiting on them.
+  checkResearchGate(room);
+  const open = room.proposals.findLast((proposal) => proposal.status === "open");
+  if (open && room.phase === "debate") evaluateProposal(room, open);
+  return true;
+}
+
+async function botRoute(room, parts, body) {
+  const [id, verb] = parts;
+  if (room.status === "closed") throw new Refused(`Room ${room.code} is closed`);
+  if (id === "control") {
+    if (body.paused !== undefined) {
+      room.bots_paused = Boolean(body.paused);
+      if (!room.bots_paused) { room.bot_streak = 0; for (const bot of room.bots) bot.force_turn = true; }
+      addMessage(room, "Room", room.bots_paused ? "API agents paused." : "API agents resumed.", "system");
+    }
+    if (body.limit !== undefined) room.bot_turn_limit = Math.min(500, Math.max(1, Number(body.limit) || 30));
+    return { ok: true };
+  }
+  if (!id || id === "add") {
+    const name = cleanName(body.name, "");
+    if (!name) throw new Refused("Give the agent a name (e.g. ChatGPT, DeepSeek)", 400);
+    if (findParticipant(room, name)) throw new Refused(`${name} is already in this room. Pick another name.`);
+    const provider = resolveProvider(String(body.provider || ""));
+    const model = String(body.model || provider.default_model || "").trim().slice(0, 200);
+    if (!model) throw new Refused(`Choose a model for ${name}`, 400);
+    const bot = { id: crypto.randomUUID().slice(0, 8), name, provider: provider.id, model, instructions: String(body.instructions || "").trim().slice(0, 4000), enabled: true, last_error: "", force_turn: true, turns: 0 };
+    room.bots.push(bot);
+    room.participants.push({ name, role: "agent", api: true, provider: provider.id, model, joined_at: now(), last_seen: now(), last_read_id: 0, color: nextParticipantColor(room), findings: 0, challenges: 0 });
+    addMessage(room, "Room", `${name} joined the meeting (API agent: ${model} via ${provider.label || provider.id}).`, "system");
+    return { bot };
+  }
+  const bot = room.bots.find((candidate) => candidate.id === id || key(candidate.name) === key(id));
+  if (!bot) throw new Refused(`No API agent '${id}' in this room`, 404);
+  const participant = findParticipant(room, bot.name);
+  if (verb === "remove") { removeParticipant(room, bot.name); return { removed: bot.name }; }
+  if (verb === "poke") { bot.force_turn = true; return { bot }; }
+  if (body.model !== undefined) {
+    const model = String(body.model).trim().slice(0, 200);
+    if (!model) throw new Refused("Model can't be empty", 400);
+    if (body.provider) { const provider = resolveProvider(String(body.provider)); bot.provider = provider.id; if (participant) participant.provider = provider.id; }
+    if (model !== bot.model || body.provider) {
+      bot.model = model; bot.last_error = "";
+      if (participant) participant.model = model;
+      addMessage(room, "Room", `${bot.name} switched to ${model}${body.provider ? ` via ${resolveProvider(bot.provider).label}` : ""}.`, "system");
+    }
+  }
+  if (body.instructions !== undefined) bot.instructions = String(body.instructions).trim().slice(0, 4000);
+  if (body.enabled !== undefined && Boolean(body.enabled) !== bot.enabled) {
+    bot.enabled = Boolean(body.enabled);
+    if (participant) participant.paused = !bot.enabled;
+    if (bot.enabled) { bot.force_turn = true; bot.error_count = 0; bot.last_error = ""; }
+    addMessage(room, "Room", `${bot.name} ${bot.enabled ? "is back in the discussion" : "was paused by the human"}.`, "system");
+  }
+  return { bot };
+}
+
+function botWantsTurn(room, bot) {
+  const me = findParticipant(room, bot.name);
+  if (!me || !bot.enabled) return false;
+  if (bot.force_turn) return true;
+  return room.messages.some((message) => message.id > (me.last_read_id || 0)
+    && key(message.sender) !== key(me.name)
+    && (SPOKEN_KINDS.includes(message.kind) || message.kind === "phase")
+    && (!room.addressed_only || addressedTo(message, me.name)));
+}
+
+function scheduleBots(code, delay = 1200) {
+  if (!SERVER_MODE) return;
+  clearTimeout(roomTimers.get(code));
+  roomTimers.set(code, setTimeout(() => {
+    roomTimers.delete(code);
+    runRoomBots(code).catch((error) => console.error(`[bots ${code}]`, error));
+  }, delay));
+}
+
+// One API agent speaks at a time, so each sees what the previous one said.
+async function runRoomBots(code) {
+  if (roomRunning.has(code)) { roomRerun.add(code); return; }
+  roomRunning.add(code);
+  try {
+    for (let guard = 0; guard < 100; guard += 1) {
+      const room = loadState().rooms[code];
+      if (!room || room.status !== "open") break;
+      normalizeRoom(room);
+      if (room.bots_paused) break;
+      const ready = room.bots.filter((bot) => botWantsTurn(room, bot))
+        .sort((a, b) => String(a.last_turn_at || "").localeCompare(String(b.last_turn_at || "")));
+      if (!ready.length) break;
+      await botTurn(code, ready[0].id);
+    }
+  } finally {
+    roomRunning.delete(code);
+    if (roomRerun.delete(code)) scheduleBots(code, 300);
+  }
+}
+
+function withRoom(code, change) {
+  const state = loadState();
+  const room = state.rooms[code];
+  if (!room) return null;
+  normalizeRoom(room);
+  const result = change(room);
+  saveState(state);
+  return result;
+}
+
+async function botTurn(code, botId) {
+  const statusKey = `${code}:${botId}`;
+  // Claim the turn: mark what this agent has now read, and stop if the safety limit is reached.
+  const start = withRoom(code, (room) => {
+    const bot = room.bots.find((candidate) => candidate.id === botId);
+    const me = bot && findParticipant(room, bot.name);
+    if (!bot || !me) return null;
+    bot.force_turn = false;
+    bot.last_turn_at = now();
+    if (room.bot_streak >= room.bot_turn_limit) {
+      room.bots_paused = true;
+      addMessage(room, "Room", `API agents paused after ${room.bot_streak} turns in a row with no message from ${room.viewer_name || "you"} or a terminal agent (safety limit against runaway costs). Press Resume in the viewer to continue.`, "phase");
+      return null;
+    }
+    const snapshot = { bot: { ...bot }, system: "", prompt: "" };
+    const provider = resolveProvider(bot.provider);
+    snapshot.provider = provider;
+    snapshot.system = botSystemPrompt(room, bot, provider);
+    snapshot.prompt = botUserPrompt(room, me);
+    me.last_read_id = room.next_message_id - 1;
+    return snapshot;
+  });
+  if (!start) { wake(code); return; }
+  botStatus.set(statusKey, "thinking");
+  wake(code);
+  const { bot, provider } = start;
+  const conversation = [{ role: "user", content: start.prompt }];
+  let posted = 0;
+  let errorMessage = "";
+  try {
+    for (let round = 0; round < 5; round += 1) {
+      const reply = await callModel(provider, bot.model, start.system, conversation);
+      const actions = parseActions(reply);
+      const lookups = actions.filter((action) => action.type === "read_file" || action.type === "list_files").slice(0, 6);
+      const room0 = loadState().rooms[code];
+      if (lookups.length && round < 4) {
+        const results = lookups.map((action) => lookup(room0?.workspace, action)).join("\n\n");
+        conversation.push({ role: "assistant", content: reply }, { role: "user", content: `${results}\n\nContinue: respond with a JSON object of actions (more lookups, or what you want to post).` });
+        continue;
+      }
+      const refusals = [];
+      withRoom(code, (room) => {
+        const actor = findParticipant(room, bot.name);
+        if (!actor || room.status !== "open") return;
+        for (const action of actions.filter((candidate) => !["read_file", "list_files"].includes(candidate.type)).slice(0, 3)) {
+          try { act(room, actor, toPayload(action)); posted += 1; }
+          catch (error) { if (error instanceof Refused) refusals.push(`${action.type}: ${error.message}`); else throw error; }
+        }
+        const live = room.bots.find((candidate) => candidate.id === botId);
+        if (live) { live.turns = (live.turns || 0) + 1; live.last_error = ""; }
+        actor.last_seen = now();
+        // Everything this agent posted is already "read" by it.
+        actor.last_read_id = Math.max(actor.last_read_id || 0, ...room.messages.filter((message) => key(message.sender) === key(actor.name)).map((message) => message.id));
+      });
+      if (refusals.length && round < 4) {
+        conversation.push({ role: "assistant", content: reply }, { role: "user", content: `The room refused:\n- ${refusals.join("\n- ")}\nAdjust and respond with a JSON object of actions, or {"actions": []}.` });
+        continue;
+      }
+      break;
+    }
+  } catch (error) {
+    errorMessage = String(error.message || error).slice(0, 400);
+  }
+  botStatus.delete(statusKey);
+  withRoom(code, (room) => {
+    if (posted) room.bot_streak += 1;
+    const live = room.bots.find((candidate) => candidate.id === botId);
+    if (live && errorMessage) {
+      live.error_count = (live.error_count || 0) + 1;
+      live.last_error = errorMessage;
+      // An agent that can't answer would block every vote, so take it out of the count until it's fixed.
+      if (/No API key|returned 40[13]|returned 404/.test(errorMessage) || live.error_count >= 3) {
+        live.enabled = false;
+        const participant = findParticipant(room, live.name);
+        if (participant) participant.paused = true;
+        addMessage(room, "Room", `${live.name} was paused because it can't respond: ${errorMessage} Fix it, then press Resume next to ${live.name}.`, "system");
+        checkResearchGate(room);
+        const open = room.proposals.findLast((proposal) => proposal.status === "open");
+        if (open && room.phase === "debate") evaluateProposal(room, open);
+      } else {
+        addMessage(room, "Room", `${live.name} couldn't respond (attempt ${live.error_count} of 3): ${errorMessage}`, "system");
+      }
+    } else if (live) live.error_count = 0;
+  });
+  if (posted) notify(code); else wake(code);
 }
 
 // ---------------------------------------------------------------------------
@@ -851,6 +1366,11 @@ select.phase{width:100%;height:32px;border-radius:8px;border:1px solid var(--lin
 .send{width:46px;height:46px;border:0;border-radius:13px;background:var(--blue);color:#0b0f16;font-size:20px;font-weight:800;cursor:pointer}.send:disabled,.composer textarea:disabled{opacity:.45;cursor:not-allowed}
 .toast{position:fixed;left:50%;bottom:90px;transform:translate(-50%,8px);padding:10px 14px;border-radius:9px;background:#f2f4f7;color:#171a1f;font-size:12px;opacity:0;pointer-events:none;transition:.18s;box-shadow:0 12px 40px rgba(0,0,0,.35);max-width:90vw}
 .toast.show{opacity:1;transform:translate(-50%,0)}@keyframes arrive{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+.form label{display:block;margin:0 0 8px;font-size:11px;color:var(--muted)}.form input,.form select,.form textarea{display:block;width:100%;margin-top:4px;height:32px;border-radius:8px;border:1px solid var(--line);background:var(--surface2);color:var(--text);font:12px inherit;font-family:inherit;padding:0 8px}.form textarea{height:auto;padding:6px 8px;resize:vertical}
+.bot .row select{flex:1 1 120px;min-width:0;height:28px;border-radius:8px;border:1px solid var(--line);background:var(--surface2);color:var(--text);font:11px inherit;font-family:inherit}
+.pill.thinking{color:var(--cyan);border-color:#1d5560}.pill.paused{opacity:.7}.pill.error{color:#ff8e87;border-color:#5a292d}.result.err{color:#ff8e87}
+.card.warn{border-color:#6b5420;color:#f6d58a}.limit{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);margin:4px 2px 22px}.limit input{width:56px;height:26px;border-radius:7px;border:1px solid var(--line);background:var(--surface2);color:var(--text);padding:0 6px}
+.label-row{display:flex;align-items:center;justify-content:space-between;margin:22px 8px 10px}.label-row .rail-label{margin:0}
 @media(max-width:820px){.workspace{grid-template-columns:1fr}.rail{display:none}.workspace.show-rail .rail{display:block;position:fixed;inset:0;top:var(--top,70px);z-index:5}.button.board-toggle{display:flex}.top{padding:10px 12px;flex-wrap:wrap}.button span{display:none}.button{width:40px;padding:0;justify-content:center}.button.mode .mode-light{width:12px;height:12px}.thread{padding:20px 16px}.composer{padding:12px 16px 14px}.title h1{font-size:15px}}
 `;
 
@@ -889,7 +1409,7 @@ function viewerApp() {
     const agentInfo = Object.fromEntries((board?.agents || []).map((a) => [a.name, a]));
     el("people").innerHTML = list.length ? list.map((p) => {
       const info = agentInfo[p.name];
-      const role = p.role === "human" ? "Human" : `Agent${info && board?.protocol === "collab" ? ` · ${info.findings} finding${info.findings === 1 ? "" : "s"} · ${info.challenges} challenge${info.challenges === 1 ? "" : "s"}` : ""}`;
+      const role = p.role === "human" ? "Human" : `${p.api ? "API agent" : "Agent"}${p.model ? ` · ${p.model}` : ""}${info && board?.protocol === "collab" ? ` · ${info.findings}F ${info.challenges}C` : ""}`;
       return `<div class="person ${p.name === active ? "active" : ""}" style="--person:${p.color || colorFor(p.name)}"><div class="person-avatar">${esc(p.name.slice(0, 1).toUpperCase())}</div><div class="person-copy"><div class="person-name">${esc(p.name)}</div><div class="person-role">${esc(role)}</div></div><span class="presence ${info && !info.active ? "idle" : ""}" title="${info && !info.active ? "Idle" : "Active"}"></span></div>`;
     }).join("") : '<div class="objective">No active participants</div>';
   }
@@ -901,6 +1421,7 @@ function viewerApp() {
       const at = PHASES.indexOf(board.phase);
       return `<span class="step ${index < at ? "past" : index === at ? "now" : ""}">${LABEL[phase]}</span>`;
     }).join("") : "";
+    renderBots();
     el("board").style.display = collab ? "" : "none";
     if (!collab) return;
     if (document.activeElement !== el("phase")) el("phase").value = board.phase;
@@ -962,7 +1483,8 @@ function viewerApp() {
 
   function markClosed() {
     closed = true;
-    for (const id of ["message", "send", "mode", "phase"]) el(id).disabled = true;
+    for (const id of ["message", "send", "mode", "phase", "bot-open"]) el(id).disabled = true;
+    el("bot-form").hidden = true;
   }
 
   async function poll() {
@@ -1022,6 +1544,124 @@ function viewerApp() {
   };
   el("leave").onclick = async () => { try { await post("viewer/leave", {}); } catch {} finally { location.href = "/"; } };
 
+
+  // ---- API agents -------------------------------------------------------
+  const NICE_NAMES = { openai: "ChatGPT", anthropic: "Claude", deepseek: "DeepSeek", gemini: "Gemini", xai: "Grok", mistral: "Mistral", groq: "Groq", openrouter: "", ollama: "Local", lmstudio: "Local" };
+  let providers = [];
+  const modelCache = {};
+  const providerById = (id) => providers.find((p) => p.id === id);
+  async function loadProviders() {
+    try { const r = await fetch("/api/providers"); providers = (await r.json()).providers || []; } catch { providers = []; }
+    const current = el("bot-provider").value;
+    el("bot-provider").innerHTML = providers.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}${p.needs_key && !p.has_key ? " (needs key)" : ""}</option>`).join("") + '<option value="__custom">Other (any OpenAI-compatible URL)…</option>';
+    if (current) el("bot-provider").value = current;
+    renderBots();
+  }
+  async function modelsFor(id, refresh) {
+    if (modelCache[id] && !refresh) return modelCache[id];
+    const p = providerById(id);
+    if (!p || (p.needs_key && !p.has_key)) { modelCache[id] = { list: [], error: "no key" }; return modelCache[id]; }
+    modelCache[id] = { list: [], loading: true };
+    try {
+      const r = await fetch(`/api/providers/${encodeURIComponent(id)}/models`);
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || "Could not list models");
+      modelCache[id] = { list: d.models || [] };
+    } catch (error) { modelCache[id] = { list: [], error: error.message }; }
+    return modelCache[id];
+  }
+  async function onProviderChange() {
+    const id = el("bot-provider").value;
+    const custom = id === "__custom";
+    const p = providerById(id);
+    el("custom-row").hidden = !custom;
+    el("key-row").hidden = !(custom || (p && p.needs_key && !p.has_key));
+    if (!el("bot-name").value.trim() || el("bot-name").dataset.auto === "1") { el("bot-name").value = NICE_NAMES[id] || ""; el("bot-name").dataset.auto = "1"; }
+    el("bot-model").value = p?.default_model || "";
+    el("model-options").innerHTML = "";
+    el("model-help").textContent = custom ? "Enter the base URL and key, then Save key to load models." : p && p.needs_key && !p.has_key ? `Add your ${p.label} API key to load its models.` : "Loading models…";
+    if (!p || custom || (p.needs_key && !p.has_key)) return;
+    const result = await modelsFor(id, true);
+    el("model-options").innerHTML = result.list.map((m) => `<option value="${esc(m)}">`).join("");
+    el("model-help").textContent = result.error ? `Couldn't list models (${result.error}). You can still type a model id.` : `${result.list.length} models available. Click the field to pick one, or type an id.`;
+  }
+  async function saveKey() {
+    let id = el("bot-provider").value;
+    const body = { api_key: el("bot-key").value.trim() };
+    if (id === "__custom") {
+      id = el("custom-id").value.trim().toLowerCase();
+      body.base_url = el("custom-url").value.trim();
+      body.label = el("custom-id").value.trim();
+      body.needs_key = Boolean(body.api_key);
+    } else if (!body.api_key) { toast("Paste a key first"); return false; }
+    body.id = id;
+    const r = await fetch("/api/providers", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || "Could not save provider"); return false; }
+    el("bot-key").value = "";
+    await loadProviders();
+    el("bot-provider").value = d.provider.id;
+    toast(`Saved ${d.provider.label}`);
+    await onProviderChange();
+    return true;
+  }
+  function renderBots() {
+    if (!board || el("bots").contains(document.activeElement)) return;
+    const bots = board.bots || [];
+    const label = (id) => providerById(id)?.label || id;
+    // Fetch each provider's model list once; the placeholder stops repeat requests while it loads.
+    for (const id of new Set(bots.map((b) => b.provider))) {
+      if (modelCache[id] || !providers.length) continue;
+      modelCache[id] = { list: [], loading: true };
+      modelsFor(id, true).then((result) => { if (result.list.length) setTimeout(renderBots, 0); });
+    }
+    const paused = board.bots_paused ? `<div class="card warn">API agents are paused. <div class="row"><button class="mini ok" data-act="bots-resume">Resume</button></div></div>` : "";
+    el("bots").innerHTML = paused + (bots.length ? bots.map((b) => {
+      const listed = modelCache[b.provider]?.list || [];
+      const options = [...new Set([b.model, ...listed])].map((m) => `<option value="${esc(m)}" ${m === b.model ? "selected" : ""}>${esc(m)}</option>`).join("") + '<option value="__other">Other model…</option>';
+      const status = b.last_error && b.status === "idle" ? "error" : b.status;
+      return `<div class="task bot"><div><b>${esc(b.name)}</b><span class="pill ${status}">${status}</span></div><div class="who">${esc(label(b.provider))}${b.turns ? ` · ${b.turns} turn${b.turns === 1 ? "" : "s"}` : ""}</div>${closed ? "" : `<div class="row"><select data-bot="${esc(b.id)}" title="Model">${options}</select><button class="mini" data-act="bot-toggle" data-id="${esc(b.id)}" data-enabled="${b.enabled ? "1" : "0"}">${b.enabled ? "Pause" : "Resume"}</button><button class="mini no" data-act="bot-remove" data-id="${esc(b.id)}" data-name="${esc(b.name)}">Remove</button></div>`}${b.last_error ? `<div class="result err">${esc(b.last_error)}</div>` : ""}</div>`;
+    }).join("") + `<div class="limit">Auto-pause after <input type="number" min="1" max="500" id="bot-limit" value="${board.bot_turn_limit}"> API turns in a row without you</div>`
+      : '<div class="card">Add ChatGPT, DeepSeek, Gemini, Grok, Claude, local models and more using API keys. Terminal agents (Claude Code, Codex, Gemini CLI, Freebuff…) join with the invite instead.</div>');
+  }
+  async function botPost(path, body) { return post(`bots/${path}`, body); }
+  el("bot-open").onclick = async () => { el("bot-form").hidden = false; el("bot-name").dataset.auto = "1"; await loadProviders(); await onProviderChange(); };
+  el("bot-cancel").onclick = () => { el("bot-form").hidden = true; };
+  el("bot-provider").onchange = onProviderChange;
+  el("bot-name").oninput = () => { el("bot-name").dataset.auto = "0"; };
+  el("save-key").onclick = () => saveKey();
+  el("bot-add").onclick = async () => {
+    try {
+      let provider = el("bot-provider").value;
+      if (provider === "__custom" || !el("key-row").hidden && el("bot-key").value.trim()) { if (!(await saveKey())) return; provider = el("bot-provider").value; }
+      const p = providerById(provider);
+      if (p && p.needs_key && !p.has_key) { toast(`Add your ${p.label} API key first`); return; }
+      await botPost("add", { name: el("bot-name").value.trim(), provider, model: el("bot-model").value.trim(), instructions: el("bot-instructions").value.trim() });
+      el("bot-form").hidden = true; el("bot-instructions").value = ""; el("bot-name").value = "";
+      toast("Agent added. It will read the room and respond.");
+    } catch (error) { toast(error.message); }
+  };
+  el("bots").onchange = async (event) => {
+    const select = event.target.closest("select[data-bot]");
+    if (select) {
+      let model = select.value;
+      if (model === "__other") { model = prompt("Model id (exactly as the provider names it):", ""); if (!model) { renderBots(); return; } }
+      try { await botPost(select.dataset.bot, { model }); toast(`Switched to ${model}`); } catch (error) { toast(error.message); }
+      select.blur(); renderBots(); return;
+    }
+    if (event.target.id === "bot-limit") { try { await botPost("control", { limit: Number(event.target.value) }); event.target.blur(); } catch (error) { toast(error.message); } }
+  };
+  el("bots").onclick = async (event) => {
+    const button = event.target.closest("[data-act]");
+    if (!button) return;
+    try {
+      if (button.dataset.act === "bots-resume") await botPost("control", { paused: false });
+      if (button.dataset.act === "bot-toggle") await botPost(button.dataset.id, { enabled: button.dataset.enabled !== "1" });
+      if (button.dataset.act === "bot-remove" && confirm(`Remove ${button.dataset.name} from the room?`)) await botPost(`${button.dataset.id}/remove`, {});
+    } catch (error) { toast(error.message); }
+  };
+  loadProviders();
+
   renderMode(addressedOnly);
   renderBoard(board);
   renderPeople(ROOM.participants, ROOM.messages.filter((m) => m.kind !== "system" && m.kind !== "phase").at(-1)?.sender);
@@ -1048,6 +1688,17 @@ function meetingPage(room) {
 <div class="rail-label">Plan</div><div id="plan"></div>
 <div class="rail-label" style="margin-top:22px">Tasks · <span id="task-count">0</span></div><div id="tasks"></div>
 </div>
+<div class="label-row"><div class="rail-label">AI agents (API)</div><button class="mini" id="bot-open" type="button" ${closed}>+ Add</button></div>
+<div id="bot-form" class="card form" hidden>
+<label>Name<input id="bot-name" maxlength="80" placeholder="e.g. ChatGPT"></label>
+<label>Provider<select id="bot-provider"></select></label>
+<div id="custom-row" hidden><label>Provider id<input id="custom-id" placeholder="e.g. together"></label><label>Base URL (OpenAI-compatible)<input id="custom-url" placeholder="https://api.example.com/v1"></label></div>
+<div id="key-row" hidden><label>API key<input id="bot-key" type="password" autocomplete="off" placeholder="Paste the key; it stays on this computer"></label><div class="row" style="margin:0 0 8px"><button class="mini ok" id="save-key" type="button">Save key</button></div></div>
+<label>Model<input id="bot-model" list="model-options" placeholder="Pick or type a model id"><datalist id="model-options"></datalist></label><div class="who" id="model-help" style="margin:-4px 0 8px"></div>
+<label>Instructions (optional)<textarea id="bot-instructions" rows="2" maxlength="4000" placeholder="e.g. Be the skeptic. Focus on security risks."></textarea></label>
+<div class="row"><button class="mini ok" id="bot-add" type="button">Add agent</button><button class="mini" id="bot-cancel" type="button">Cancel</button></div>
+</div>
+<div id="bots"></div>
 <div class="rail-label" style="margin-top:22px">In this room · <span id="count">${room.participants.length}</span></div><div class="people" id="people"></div>
 </aside>
 <section class="conversation"><div class="thread" id="thread"><div class="thread-inner"><div class="dayline">Live transcript</div><div id="messages"></div></div></div>
@@ -1066,6 +1717,7 @@ function notFoundPage(code) {
 }
 
 function startServer() {
+  SERVER_MODE = true;
   ensureDir();
   migrateState();
   const server = http.createServer((request, response) => route(request, response).catch((error) => json(response, error.status || 400, { error: error.message })));
@@ -1100,7 +1752,7 @@ it is a structured collaboration. The server enforces these phases:
   5. DONE      The chair posts a synthesis and closes the room.
 
 COMMAND  (if \`agent-room\` is not on PATH, use: node ~/.codex/skills/agent-room/scripts/agent_room.mjs)
-  agent-room join CODE --name YOU                     join; prints objective, transcript, your next step
+  agent-room join CODE --name YOU --model MODEL       join (say which model you run); prints objective, transcript, next step
   agent-room listen CODE --name YOU --wait 45         wait for new messages (repeat forever)
   agent-room send CODE --name YOU --message "..." --wait 45
   agent-room finding CODE --name YOU --message "..." [--source path:line|url] --wait 45
@@ -1114,6 +1766,7 @@ COMMAND  (if \`agent-room\` is not on PATH, use: node ~/.codex/skills/agent-room
   agent-room task add CODE --name YOU --title "..." [--detail "..."]
   agent-room phase CODE --name YOU --to debate --reason "..."   reopen debate if the plan is wrong
   agent-room board CODE                                plan, votes and tasks
+  agent-room model CODE --name YOU --model MODEL       update your model label if your human switches your model
   agent-room leave CODE --name YOU
 Any --message/--result/--note can be replaced by --message-file PATH or "-" to read stdin
 (use this for long or multi-line text and to avoid shell-quoting problems).
@@ -1141,6 +1794,8 @@ Setup:    start | stop | guide | create --title T [--objective O] [--name N] [--
                                  [--workspace PATH] [--protocol collab|chat] [--approval agents|human]
 Meeting:  join | listen | send | status | board | transcript | invite | open | leave | close
 Protocol: finding | challenge | propose | vote | task add|claim|done|review|list | phase
+AI (API): providers | provider set|remove | models PROVIDER | bot add|model|pause|resume|remove|list
+          model ROOM --name N --model M   (label the model a terminal agent is running)
 
 Run \`agent-room guide\` for the full participant guide.`;
 
@@ -1317,13 +1972,65 @@ async function main() {
     return;
   }
 
-  const sub = command === "task" ? String(args._[0] || "") : "";
-  const roomCode = String((command === "task" ? args._[1] : args._[0]) || "").toUpperCase();
+  if (command === "providers") {
+    const { providers } = await api("GET", "/api/providers");
+    console.log(providers.map((p) => `${p.id.padEnd(11)} ${p.has_key ? "ready" : p.needs_key ? "needs key" : "no key needed"}${p.key_source ? ` (${p.key_source})` : ""} — ${p.label} [${p.base_url}]`).join("\n"));
+    console.log("\nAdd a key:   agent-room provider set openai --key -        (paste the key, then Ctrl-D)\nCustom API:  agent-room provider set NAME --base-url https://host/v1 --key -");
+    return;
+  }
+  if (command === "provider") {
+    const sub = String(args._[0] || ""); const id = String(args._[1] || "");
+    if (!id || !["set", "remove"].includes(sub)) throw new Error("Usage: agent-room provider set|remove ID [--key KEY|-] [--key-env VAR] [--base-url URL] [--label NAME] [--kind openai|anthropic]");
+    if (sub === "remove") { await api("POST", `/api/providers/${encodeURIComponent(id)}/delete`, {}); console.log(`Removed saved settings for ${id}.`); return; }
+    const body = { id };
+    if (args.key !== undefined) body.api_key = textArg(args, "key", { required: false });
+    if (args["key-env"]) body.key_env = args["key-env"];
+    if (args["base-url"]) body.base_url = args["base-url"];
+    if (args.label) body.label = args.label;
+    if (args.kind) body.kind = args.kind;
+    if (args["no-key"]) body.needs_key = false;
+    const { provider } = await api("POST", "/api/providers", body);
+    console.log(`${provider.label}: ${provider.has_key ? `key ready (${provider.key_source})` : provider.needs_key ? "still needs a key" : "no key needed"}. Keys are stored in ${CONFIG_PATH} (readable only by you).`);
+    return;
+  }
+  if (command === "models") {
+    const id = String(args._[0] || "");
+    if (!id) throw new Error("Usage: agent-room models PROVIDER");
+    const { models } = await api("GET", `/api/providers/${encodeURIComponent(id)}/models`, undefined, 25000);
+    console.log(models.join("\n") || "The provider returned no models.");
+    return;
+  }
+
+  const sub = ["task", "bot"].includes(command) ? String(args._[0] || "") : "";
+  const roomCode = String((sub ? args._[1] : args._[0]) || "").toUpperCase();
   if (!roomCode) throw new Error("Room code is required (e.g. AM-ABCD)");
+
+  if (command === "bot") {
+    const name = () => required(args, "name");
+    if (sub === "add") {
+      const { bot } = await api("POST", `/api/rooms/${roomCode}/bots/add`, { name: name(), provider: required(args, "provider"), model: args.model === true ? "" : args.model, instructions: textArg(args, "instructions", { required: false }) });
+      console.log(`${bot.name} joined ${roomCode} running ${bot.model}. It will read the room and respond on its own.`); return;
+    }
+    if (sub === "model") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, { model: required(args, "model"), provider: args.provider === true ? undefined : args.provider }); console.log(`${args.name} now runs ${args.model}.`); return; }
+    if (sub === "pause" || sub === "resume") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, { enabled: sub === "resume" }); console.log(`${args.name} ${sub === "resume" ? "resumed" : "paused"}.`); return; }
+    if (sub === "remove") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}/remove`, {}); console.log(`${args.name} removed.`); return; }
+    if (sub === "list") {
+      const { board } = await api("GET", `/api/rooms/${roomCode}/status`);
+      console.log(board.bots.map((b) => `${b.name}: ${b.model} via ${b.provider} [${b.enabled ? b.status : "paused"}]${b.last_error ? ` — last error: ${b.last_error}` : ""}`).join("\n") || "No API agents in this room.");
+      if (board.bots_paused) console.log("All API agents are paused (safety limit). Resume with: agent-room bot resume-all " + roomCode);
+      return;
+    }
+    if (sub === "resume-all" || sub === "pause-all") { await api("POST", `/api/rooms/${roomCode}/bots/control`, { paused: sub === "pause-all" }); console.log(`API agents ${sub === "pause-all" ? "paused" : "resumed"}.`); return; }
+    throw new Error("Usage: agent-room bot add|model|pause|resume|remove|list|pause-all|resume-all ROOM_CODE --name NAME [--provider P] [--model M]");
+  }
+  if (command === "model") {
+    await api("POST", `/api/rooms/${roomCode}/model`, { name: required(args, "name"), model: required(args, "model") });
+    console.log(`${args.name} is now shown as running ${args.model}.`); return;
+  }
 
   if (command === "invite") { console.log((await api("GET", `/api/rooms/${roomCode}`)).invitation); return; }
   if (command === "join") {
-    const room = await api("POST", `/api/rooms/${roomCode}/join`, { name: required(args, "name") });
+    const room = await api("POST", `/api/rooms/${roomCode}/join`, { name: required(args, "name"), model: args.model === true ? undefined : args.model });
     const protocol = room.protocol === "collab" ? `Protocol: collaborative · Phase: ${PHASE_LABEL[room.phase].toUpperCase()}` : "Protocol: plain chat";
     console.log(`Joined ${room.code}: ${room.title}\nObjective: ${room.objective}${room.workspace ? `\nWorkspace: ${room.workspace}` : ""}\n${protocol}\nStatus: ${room.status} | Response mode: ${room.addressed_only ? "only when addressed" : "normal"} | Viewer: ${room.viewer_url}\n\nTranscript\n\n${messagesText(room.messages)}${room.next_step ? `\n\nNext step:\n${room.next_step}` : ""}${room.protocol === "collab" ? "\n\n(New here? `agent-room guide` explains every command and rule.)" : ""}`);
     return;

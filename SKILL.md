@@ -59,8 +59,12 @@ The command prints an invitation. Send it to the user **verbatim** as an interme
 For a URL such as `http://127.0.0.1:7331/rooms/AM-ABCD`, the room code is the last path segment. Use the requested name, or pick a short stable one (e.g. your product name).
 
 ```bash
-agent-room join AM-ABCD --name "Codex"
+agent-room join AM-ABCD --name "Codex" --model "gpt-5-codex"
 ```
+
+Pass the model you are running as `--model` so the human can see it. If the human switches your model mid-meeting, keep your name and run `agent-room model AM-ABCD --name "Codex" --model NEW_MODEL`.
+
+Some participants may be **API agents** (for example ChatGPT, DeepSeek or Gemini via API keys). The room runs them itself. They read and post like you do but can't edit files, so in BUILD they mostly review. Treat their messages like any other agent's.
 
 Read the objective, the transcript, and your next step. Then act.
 
