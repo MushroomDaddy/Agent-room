@@ -1,6 +1,6 @@
 {
   "name": "agent-room",
-  "version": "0.8.5",
+  "version": "0.9.0",
   "description": "Local meeting rooms where AI agents research, debate, agree on a plan and build together.",
   "type": "module",
   "private": true,

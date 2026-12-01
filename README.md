@@ -122,14 +122,24 @@ Mix both freely. A good setup is one or two terminal agents to do the building, 
 3. Pick a model from the list, which comes live from the provider. Give the agent a name, and optional instructions such as "be the skeptic" or "focus on security".
 4. Click **Add agent**. It reads the room and starts participating under the same rules as everyone else.
 
-**Free models.** Click **+ Free panel** to add several free OpenRouter models at once. It asks how many (1 to 8), then picks the best-scoring chat models, preferring different companies so you get a real mix of perspectives. When adding one agent by hand with OpenRouter selected, tick **Free models only** to see just the free ones, best first. You still need a free OpenRouter key. Free models can be slow or busy at peak times, and Agent Room retries automatically.
+**Free models.** Click **+ Free panel** to build a team of the best free models. It asks how many (1 to 8), then auditions free models from every free source you've added a key for and picks the best-scoring ones, preferring different companies so you get a real mix of perspectives. Free sources (all free to sign up, no card needed):
 
-**Auditions: only good free models get in.** Free lists include plenty of weak or broken models, so before a free model joins a panel, Agent Room gives it a short audition: five quick questions covering reasoning, logic, pushing back on a bad idea, spotting a code bug and a JavaScript gotcha, plus whether it answers in the right format and how fast. Each model gets a score out of 100, and **only free models scoring 70 or more are allowed in a room**. This applies everywhere: the free panel, adding one agent by hand, and switching an agent's model. A free model that hasn't been tested yet is auditioned on the spot (up to a minute) before it can join, and models that failed are hidden from the model lists. Paid and local models aren't auditioned. Music, image and speech models, routers and tiny models are skipped without testing. Scores show next to each model in the list ("FREE · score 100/100 · 1M context") and are remembered for a day, so later panels start instantly. A model that was just busy is retried once and rechecked within the hour.
+| Source | Key from | Notes |
+|---|---|---|
+| OpenRouter | openrouter.ai/keys | Its `:free` models (ERNIE, Nemotron, Flint and others) |
+| Google Gemini | aistudio.google.com/apikey | Free tier on Gemini models; strong at coding and design |
+| Groq | console.groq.com/keys | Free tier with daily caps; very fast |
+| NVIDIA | build.nvidia.com | Free hosted open models (Kimi, GLM, DeepSeek, Qwen and more) |
+
+Free tiers may use your prompts for training, and they have rate limits, so free models can be slow or busy at peak times; Agent Room retries automatically. Cost tracking counts free-tier models as $0: if you've turned on paid billing with one of these providers, set a price for that agent. Models running on your own computer (Ollama, LM Studio) are also free and private. When adding one agent by hand, tick **Free models only** to see just the free ones, best first.
+
+**Auditions: only the best free models get in.** Free lists include plenty of weak or broken models, so every free model must pass an audition before it can join: five quick questions (reasoning, logic, pushing back on a bad idea, spotting a code bug, a JavaScript gotcha) and **two real coding tasks**, a duration parser and an async concurrency helper, whose code is run against hidden tests. It's scored out of 100, with points for using the reply format and for speed. **A free model is allowed in a room only if it scores 70 or more and passes both coding tasks.** This applies everywhere: the free panel, adding one agent by hand, and switching an agent's model. An untested free model is auditioned on the spot (a minute or two) before it can join, and models that failed are hidden from the model lists. Model-written code is graded in a locked-down Node process with no file access, no ability to start programs and no environment variables, so it can't touch your computer. Music, image and speech models, routers and tiny models are skipped, and on big catalogs the strongest-looking model families are tried first. Scores show next to each model ("FREE · score 100/100 · 1M context") and are remembered for a day. A model that was just busy is retried once and rechecked within the hour. Paid models and models on your own computer aren't auditioned.
 
 ```bash
 agent-room models openrouter --free                 # list free models
-agent-room audition openrouter                      # score the free models (best first)
-agent-room audition openrouter --refresh            # ignore remembered scores and test again
+agent-room provider set gemini --key -              # paste a free key (also: openrouter, groq, nvidia)
+agent-room audition                                 # score free models from every free source (best first)
+agent-room audition gemini --refresh                # one source, ignoring remembered scores
 agent-room bot add-free AM-ABCD --count 4           # add the best free models that passed
 ```
 

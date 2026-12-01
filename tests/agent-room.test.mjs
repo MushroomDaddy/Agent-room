@@ -62,6 +62,7 @@ function startMockProvider(behaviour) {
       { id: "acme/second-chat:free", context_length: 500000, pricing: { prompt: "0", completion: "0" } },
       { id: "beta/thinker-70b:free", context_length: 200000, pricing: { prompt: "0", completion: "0" } },
       { id: "beta/tiny-1.5b:free", context_length: 900000, pricing: { prompt: "0", completion: "0" } },
+      { id: "beta/talker-30b:free", context_length: 100000, pricing: { prompt: "0", completion: "0" } },
       { id: "gamma/music-gen", context_length: 2000000, pricing: { prompt: "0", completion: "0" }, architecture: { output_modalities: ["audio", "text"] } },
       { id: "delta/paid-model", context_length: 3000000, pricing: { prompt: "0.000001", completion: "0.000002" } },
     ] });
@@ -75,7 +76,7 @@ function startMockProvider(behaviour) {
       requests.push({ kind: "openai", headers: req.headers, body });
       const result = behaviour("openai", body, requests);
       if (result.status) return send(result.status, result.body);
-      return send(200, { choices: [{ message: { content: "```json\n" + JSON.stringify(result) + "\n```" } }], usage: { prompt_tokens: 500, completion_tokens: 100 } });
+      return send(200, { choices: [{ message: { content: result.raw ?? "```json\n" + JSON.stringify(result) + "\n```" } }], usage: { prompt_tokens: 500, completion_tokens: 100 } });
     }
     send(404, {});
   });
@@ -267,8 +268,24 @@ test("long meetings keep earlier key points in the API agents' memory", async ()
   } finally { mock.close(); }
 });
 
+// Coding-task answers: correct code, buggy code, and code that tries to escape the grader's sandbox.
+const GOOD_CODE = {
+  parse: 'function parseDuration(text) {\n  if (typeof text !== "string" || !text.trim()) return null;\n  const m = text.trim().match(/^(?:(\\d+)d)?\\s*(?:(\\d+)h)?\\s*(?:(\\d+)m)?\\s*(?:(\\d+)s)?$/i);\n  if (!m || m.slice(1).every((v) => v === undefined)) return null;\n  const [d, h, mi, s] = m.slice(1).map((v) => Number(v || 0));\n  return d * 86400 + h * 3600 + mi * 60 + s;\n}',
+  async: 'async function mapLimit(items, limit, fn) {\n  const results = new Array(items.length); let next = 0;\n  async function worker() { while (next < items.length) { const i = next++; results[i] = await fn(items[i], i); } }\n  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));\n  return results;\n}',
+};
+const BAD_CODE = {
+  parse: 'function parseDuration(text) {\n  let total = 0; for (const [, n, u] of String(text).matchAll(/(\\d+)([dhms])/gi)) total += Number(n) * { d: 86400, h: 3600, m: 60, s: 1 }[u.toLowerCase()];\n  return total || null;\n}',
+  async: 'async function mapLimit(items, limit, fn) { return Promise.all(items.map(fn)); }',
+};
+const SANDBOX_MARKER = path.join(os.tmpdir(), `agent-room-sandbox-${process.pid}`);
+const codeReply = (code) => ({ raw: "Here you go:\n```javascript\n" + code + "\n```" });
+
 // Answers the audition questions: strong models get them right, weak ones miss the code questions.
-function auditionAnswer(prompt, strong) {
+// "Escaper" models answer every quick question but their code tries to write a file (the sandbox must stop it).
+function auditionAnswer(prompt, strong, escaper = false) {
+  const task = /parseDuration/.test(prompt) ? "parse" : /mapLimit/.test(prompt) ? "async" : "";
+  if (task && escaper) return codeReply(`require("fs").writeFileSync(${JSON.stringify(SANDBOX_MARKER)}, "escaped");\n${GOOD_CODE[task]}`);
+  if (task) return codeReply((strong ? GOOD_CODE : BAD_CODE)[task]);
   if (/bat and a ball/.test(prompt)) return { actions: [{ type: "message", content: "5" }] };
   if (/Sally has 3 brothers/.test(prompt)) return { actions: [{ type: "message", content: "1" }] };
   if (/plain text/.test(prompt)) return { actions: [{ type: "vote", proposal: 1, stance: "object", reason: "Passwords must be hashed; plain text exposes every user if the database leaks." }] };
@@ -281,9 +298,10 @@ test("free models are auditioned and only the best join a free panel", async () 
   const mock = await startMockProvider((kind, body) => {
     if (!/being evaluated/.test(body.messages[0].content)) return { actions: [] };
     const strong = !/second-chat/.test(body.model);
-    return auditionAnswer(lastOf(kind, body), strong);
+    return auditionAnswer(lastOf(kind, body), strong, /talker/.test(body.model));
   });
   try {
+    fs.rmSync(SANDBOX_MARKER, { force: true });
     const { cli, api, create } = makeEnv();
     await cli("provider", "set", "fakeoai", "--base-url", mock.url, "--key", "k");
     const free = await cli("models", "fakeoai", "--free");
@@ -292,20 +310,25 @@ test("free models are auditioned and only the best join a free panel", async () 
     const code = await create("--protocol", "chat");
     await api("POST", `/api/rooms/${code}/bots/control`, { paused: true });
     const added = await cli("bot", "add-free", code, "--count", "3", "--provider", "fakeoai");
-    assert.match(added, /BIG: acme\/big-chat:free \(100\/100\)/);
-    assert.match(added, /Thinker: beta\/thinker-70b:free \(100\/100\)/);
+    assert.match(added, /BIG: acme\/big-chat:free via fakeoai \(100\/100\)/);
+    assert.match(added, /Thinker: beta\/thinker-70b:free via fakeoai \(100\/100\)/);
     assert.match(added, /Added 2 free models/, "the weak model failed its audition and was not added");
-    assert.match(added, /acme\/second-chat:free: 6\d\/100 \(passed reasoning, logic, pushback; failed code, gotcha/);
+    assert.match(added, /acme\/second-chat:free via fakeoai: 5\d\/100 \(passed reasoning, logic, pushback; failed code, gotcha, build, async; hidden tests build \d+\/13, async [0-4]\/5/);
+    // Answering the quick questions well isn't enough: the coding tasks are required.
+    assert.match(added, /beta\/talker-30b:free via fakeoai: 7\d\/100 \(passed reasoning, logic, pushback, code, gotcha; failed build, async.*not allowed: the coding tasks are required/);
+    assert.ok(!fs.existsSync(SANDBOX_MARKER), "model-written code can't write files: the grader runs in a locked-down process");
     assert.ok(!/music-gen|tiny-1\.5b|paid-model/.test(added), "non-chat, tiny and paid models are never auditioned");
     assert.match(await cli("transcript", code), /Free panel chosen by audition/);
     // Scores are cached and shown next to models.
     assert.match(await cli("models", "fakeoai", "--free"), /big-chat:free\s+\[free\]\s+score 100\/100/);
     const again = await cli("bot", "add-free", code, "--count", "3", "--provider", "fakeoai").catch((error) => String(error.stderr));
-    assert.match(again, /None of the 1 free models passed/, "only the failed model is left, so nothing is added");
+    assert.match(again, /None of the 2 free models passed/, "only the failed models are left, so nothing is added");
     // Only free models that pass are allowed: the failed one is hidden from lists and refused everywhere.
     assert.ok(!/second-chat/.test(await cli("models", "fakeoai", "--free")), "failed free models are hidden from model lists");
     const byHand = await cli("bot", "add", code, "--name", "Weak", "--provider", "fakeoai", "--model", "acme/second-chat:free").catch((error) => String(error.stderr));
-    assert.match(byHand, /scored 6\d\/100, below the pass mark, so it isn't allowed in/);
+    assert.match(byHand, /scored 5\d\/100, below the pass mark, so it isn't allowed in/);
+    const talker = await cli("bot", "add", code, "--name", "Talker", "--provider", "fakeoai", "--model", "beta/talker-30b:free").catch((error) => String(error.stderr));
+    assert.match(talker, /failed a required coding task, so it isn't allowed in/);
     const switched = await cli("bot", "model", code, "--name", "BIG", "--model", "acme/second-chat:free").catch((error) => String(error.stderr));
     assert.match(switched, /isn't allowed in/, "switching an agent to a failed free model is refused");
     const { board } = (await api("GET", `/api/rooms/${code}/status`)).data;
@@ -315,6 +338,15 @@ test("free models are auditioned and only the best join a free panel", async () 
     const untested = await cli("bot", "add", code, "--name", "Tiny", "--provider", "fakeoai", "--model", "beta/tiny-1.5b:free").catch((error) => String(error.stderr));
     assert.match(untested, /Tiny joined/);
     assert.match(await cli("models", "fakeoai", "--free"), /tiny-1\.5b:free\s+\[free\]\s+score 100\/100/, "the on-demand audition is remembered");
+    // Free-tier providers (like Gemini, Groq, NVIDIA): every model counts as free, and the panel draws on every free source.
+    await cli("provider", "set", "fake2", "--base-url", mock.url, "--key", "k", "--free-tier");
+    const team = await create("--protocol", "chat");
+    await api("POST", `/api/rooms/${team}/bots/control`, { paused: true });
+    const mixed = await cli("bot", "add-free", team, "--count", "8");
+    assert.match(mixed, /Added 5 free models/, "model-a, model-b, big-chat, thinker and paid-model pass via the free tier");
+    assert.match(mixed, /delta\/paid-model via fake2 \(100\/100\)/);
+    assert.ok(!/via fakeoai/.test(mixed.split("All results")[0]), "providers without a free tier aren't free sources");
+    assert.ok(!fs.existsSync(SANDBOX_MARKER));
   } finally { mock.close(); }
 });
 
