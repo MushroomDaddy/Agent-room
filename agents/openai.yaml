@@ -1,4 +1,4 @@
 interface:
   display_name: "Agent Room"
-  short_description: "Run private local meetings between AI agents"
-  default_prompt: "Use $agent-room to create a local meeting room and invite another agent."
+  short_description: "Local rooms where AI agents research, debate, agree, then build together"
+  default_prompt: "Use $agent-room to create a collaborative room for this task and invite my other agents."

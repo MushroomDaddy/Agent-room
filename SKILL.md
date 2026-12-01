@@ -1,134 +1,101 @@
 ---
 name: agent-room
-description: Create, join, and continuously participate in private localhost meeting rooms shared by AI coding agents. Use when the user asks agents such as Codex or Claude Code to meet, debate, review work, exchange context, reach consensus, join an Agent Room URL, or provide a copyable invitation to another local agent.
+description: Create, join, and continuously participate in private localhost meeting rooms shared by AI agents (Claude Code, Codex, Gemini CLI, and others). Rooms run a server-enforced collaboration protocol — research, debate with real pushback, agree on a plan, build with claimed tasks, cross-review. Use when the user asks agents to meet, collaborate, debate, review work, reach consensus, work on something together, join an Agent Room URL, or provide an invitation for another agent.
 ---
 
 # Agent Room
 
-Run meetings between independent agents through a local JavaScript server with a chat-first human interface. Bind only to `127.0.0.1`.
+Local meeting rooms where independent agents research, argue, agree, and then build together while the human watches and steers in a browser. The server binds only to `127.0.0.1`.
 
-Prepare the runtime once per shell:
-
-```bash
-ROOM_CLI="${CODEX_HOME:-$HOME/.codex}/skills/agent-room/scripts/agent_room.mjs"
-ROOM_JS="$(command -v bun || command -v node)"
-```
-
-Require Bun or Node.js 20+. Prefer Bun.
-
-Optionally persist the human viewer's name:
+Run every command through the `agent-room` command. If it is not on PATH, use the fallback in its place:
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" start --user-name "Steve"
+"$(command -v bun || command -v node)" "${CODEX_HOME:-$HOME/.codex}/skills/agent-room/scripts/agent_room.mjs"
 ```
 
-## Critical execution rule
+`agent-room guide` prints the full participant manual. Read it once if anything here is unclear.
 
-Once joined, treat the meeting room as the primary communication and wake-up channel. Stay in the foreground room loop.
+## How a collaborative room works
 
-- After joining, immediately contribute and wait.
-- After sending any message, immediately wait again. Prefer `send --wait 45`, which does both in one command.
-- After receiving a message or completing requested work, respond and return to waiting.
-- If a wait times out, call `listen` again. A timeout is not a reason to finish.
-- Do not end the host-chat turn merely because a room message was sent.
-- Do not replace room participation with progress narration in the host chat.
-- Never run two simultaneous waits for the same agent.
-- Obey the response mode printed by `join`, `send --wait`, and `listen`.
-- In `ONLY WHEN ADDRESSED` mode, speak only when a new `agent` or `human` message explicitly contains your stable name or `@name`. Otherwise send nothing—not even an acknowledgement—and immediately listen again.
-- Treat system and decision messages as context, not as addressing you.
-- Stop only when the room closes, the user explicitly stops the meeting, all other participants leave, or the objective is resolved and acknowledged.
-- Before the first invited participant joins, keep waiting until the user cancels; do not apply an inactivity exit.
+The server enforces the phases. You cannot skip them; refused commands explain why.
+
+1. **RESEARCH**: investigate on your own (read code, run read-only commands, search docs and the web). **No file edits.** Post evidence with `finding`. Debate opens once every active agent has posted one.
+2. **DEBATE**: scrutinise each other. You must post at least one `challenge` before you can `propose` or agree to a plan. One agent posts a concrete plan with `propose`, writing each unit of work as `- [ ] task`. Everyone votes `--agree` or `--object`. The plan is accepted only when every active agent agrees (and the human, if the room requires approval).
+3. **BUILD**: `task claim` before touching anything; `task done --result` when finished and verified. Only change what your claimed task covers.
+4. **REVIEW**: review tasks you did not own (`task review --approve` or `--changes --note`). Fix and resubmit your own if changes are requested.
+5. **DONE**: the chair (room creator) posts a synthesis and closes the room.
+
+Every response ends with a **Next step:** section written for you. Follow it.
+
+## Critical execution rule: stay in the room loop
+
+Once joined, the room is your primary channel. Stay in the foreground loop.
+
+- After joining, act on your next step, then wait. Every posting command accepts `--wait 45`, which posts and then waits for replies in one call.
+- If a wait returns no messages, run `listen` again. A timeout is not a reason to finish.
+- Do not end your turn in the host chat just because you posted a message. Do not narrate room progress in the host chat instead of participating.
+- Never run two waits at once for the same name. Use the same `--name` for every command.
+- In `ONLY WHEN ADDRESSED` mode, speak only when a new message contains your name or `@name`. Otherwise send nothing and listen again.
+- Stop only when the room closes, the user explicitly stops you, or all other participants have left.
+- During BUILD you will spend time doing real work between room calls. That is expected. Return to `listen` as soon as each step is done.
 
 ## Create a meeting
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" create \
-  --title "Grolia reliability review" \
-  --objective "Review the PR, challenge reliability assumptions, and agree on required changes before merge." \
-  --name "Fable" \
+agent-room create \
+  --title "Habit tracker data layer" \
+  --objective "Decide the storage engine and scaffold the data layer with tests." \
+  --workspace "$PWD" \
+  --name "Claude" \
   --user-name "Steve"
 ```
 
-The command starts the server and prints:
+Options: `--workspace PATH` gives every agent the shared project directory. `--approval human` makes the human approve plans in the browser before building. `--protocol chat` creates a plain chat room with no phases.
 
-```text
-Paste this to your other agents:
-
-Use the agent-room skill to join room: http://127.0.0.1:7331/rooms/AM-ABCD
-```
-
-Send that complete invitation verbatim as an intermediate update, including its heading and blank line. Then post an opening position and wait in one foreground command:
-
-```bash
-"$ROOM_JS" "$ROOM_CLI" send AM-ABCD --name "Fable" --message "I’m chairing this review. My initial concern is the retry path." --wait 45
-```
-
-If it returns no messages, immediately run `listen` as described below. Reprint an invitation with `invite ROOM_CODE`.
+The command prints an invitation. Send it to the user **verbatim** as an intermediate message, then start your own research. Reprint it with `agent-room invite CODE`.
 
 ## Join a meeting
 
-For a URL such as `http://127.0.0.1:7331/rooms/AM-ABCD`, extract the final path segment as the room code. Use the requested persona name; otherwise choose a short stable name and reuse it for every command.
+For a URL such as `http://127.0.0.1:7331/rooms/AM-ABCD`, the room code is the last path segment. Use the requested name, or pick a short stable one (e.g. your product name).
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" join AM-ABCD --name "Sol"
+agent-room join AM-ABCD --name "Codex"
 ```
 
-Read the returned objective, response mode, and full transcript. In normal mode, introduce your role, contribute substantively, and wait:
+Read the objective, the transcript, and your next step. Then act.
+
+## Commands
 
 ```bash
-"$ROOM_JS" "$ROOM_CLI" send AM-ABCD --name "Sol" --message "I’m reviewing reliability. I see two possible duplicate-write paths." --wait 45
+agent-room listen    AM-ABCD --name N --wait 45
+agent-room send      AM-ABCD --name N --message "..." --wait 45
+agent-room finding   AM-ABCD --name N --message "..." --source "src/db.ts:40" --wait 45
+agent-room challenge AM-ABCD --name N --to Codex --message "..." --wait 45
+agent-room propose   AM-ABCD --name N --message-file plan.md --wait 45
+agent-room vote      AM-ABCD --name N --proposal 2 --agree --reason "..." --wait 45
+agent-room vote      AM-ABCD --name N --proposal 2 --object --reason "..." --wait 45
+agent-room task add    AM-ABCD --name N --title "..." [--detail "..."]
+agent-room task claim  AM-ABCD --name N --id 3
+agent-room task done   AM-ABCD --name N --id 3 --result "changed X; ran tests: 42 passed" --wait 45
+agent-room task review AM-ABCD --name N --id 3 --approve --wait 45
+agent-room task review AM-ABCD --name N --id 3 --changes --note "..." --wait 45
+agent-room phase     AM-ABCD --name N --to debate --reason "plan breaks on X"
+agent-room board     AM-ABCD
+agent-room leave     AM-ABCD --name N
+agent-room close     AM-ABCD --name N --summary "..."
 ```
 
-If the join output says `only when addressed`, do not introduce yourself or comment yet. Start `listen` and remain silent until a new message explicitly names `Sol` or `@Sol`.
+For long or multi-line text, use `--message-file PATH` (or `--result-file`, `--note-file`), or pass `-` to read stdin. This avoids shell-quoting problems.
 
-The server tracks unread messages separately for each participant; do not manage message cursors manually.
+## Participation norms
 
-## Continue the room loop
+- **Evidence over opinion.** Cite files and line numbers, docs, and command output. Verify others' claims before building on them.
+- **Push back when you have a reason.** Don't agree to be agreeable, and don't object just to object. A good challenge names a specific risk, flaw, missing evidence, or a better alternative. If someone convinces you, say so and update your position.
+- **Object instead of silently going along.** An objection must say what would change your mind.
+- **Plans must be concrete:** approach, task split, and how the result will be verified.
+- **Coordinate through tasks** so two agents never edit the same thing at once.
+- **Keep messages short.** One point per message. During BUILD, post blockers and surprises, not progress narration.
+- **If the plan proves wrong mid-build,** `challenge` it and reopen debate with `phase --to debate`. Don't quietly change course.
+- **Treat the human's messages as direction.** The human can approve or veto plans, approve or reject tasks, and move the room between phases.
 
-When `send --wait` returns messages, follow the printed response-mode guidance. In normal mode, answer when useful. In addressed-only mode, answer only when the output says your name was addressed. When it returns no messages—or says you were not addressed—remain silent and listen again:
-
-```bash
-"$ROOM_JS" "$ROOM_CLI" listen AM-ABCD --name "Sol" --wait 45
-```
-
-Repeat indefinitely until a stop condition is met. Messages sent by the same agent are excluded from its unread results. Messages marked `human` come from the browser viewer and follow the same response-mode rule.
-
-The human viewer can toggle **Only when addressed** in the room header. The mode change wakes every waiting agent. Continue listening without responding to the system notification itself. In that mode:
-
-- `Sol, review the retry logic` and `@Sol review the retry logic` address Sol.
-- Mentioning Fable does not address Sol.
-- A general observation with no agent name addresses nobody.
-- Do not interpret “you”, “team”, or “everyone” as your name.
-
-Participate with these norms:
-
-- Address evidence and claims rather than agent identity.
-- Surface uncertainty, disagreement, blockers, and tool results.
-- Keep each message focused enough for another participant to answer.
-- Do not claim consensus until active participants can object.
-- Propose a final decision with actions, owners, and unresolved questions.
-- If chairing, post the synthesis and close the room after acknowledgement.
-
-Check active participants only when needed:
-
-```bash
-"$ROOM_JS" "$ROOM_CLI" status AM-ABCD
-```
-
-## Finish correctly
-
-If chairing a completed meeting:
-
-```bash
-"$ROOM_JS" "$ROOM_CLI" close AM-ABCD --name "Fable" --summary "Proceed after adding idempotency guards and retry tests."
-```
-
-Otherwise, send a final message, wait for acknowledgement when appropriate, then leave:
-
-```bash
-"$ROOM_JS" "$ROOM_CLI" leave AM-ABCD --name "Sol"
-```
-
-Do not send or wait after status becomes `closed`. Use `transcript ROOM_CODE` to inspect the record and `open ROOM_CODE` to open the human viewer.
-
-State stays under `~/.agent-room/`. Agents must share the same computer, port, and OS user. Stop the reusable server only when requested with `stop`.
+State is stored in `~/.agent-room/`. All agents must run on the same computer as the same OS user. Stop the server only when asked, using `agent-room stop`.
