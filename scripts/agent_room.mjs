@@ -8,6 +8,8 @@ import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import dns from "node:dns/promises";
+import net from "node:net";
 
 const HOST = process.env.AGENT_ROOM_HOST || "127.0.0.1";
 const PORT = Number(process.env.AGENT_ROOM_PORT || 7331);
@@ -18,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.7.0";
+const VERSION = "0.8.0";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -78,6 +80,8 @@ function normalizeRoom(room) {
   set("bots_paused", false);
   set("bot_turn_limit", 30);
   set("bot_streak", 0);
+  set("budget", 0);
+  set("spent", 0);
   for (const [index, participant] of (room.participants || []).entries()) {
     if (!participant.role) { participant.role = "agent"; changed = true; }
     if (!Number.isFinite(participant.last_read_id)) { participant.last_read_id = latest; changed = true; }
@@ -499,6 +503,8 @@ function boardOf(room) {
     bots_paused: Boolean(room.bots_paused),
     bot_turn_limit: room.bot_turn_limit,
     bot_streak: room.bot_streak,
+    budget: room.budget || 0,
+    spent: room.spent || 0,
   };
 }
 
@@ -849,6 +855,7 @@ const PROVIDER_PRESETS = {
   lmstudio: { label: "LM Studio (free, runs on this computer)", kind: "openai", base_url: "http://127.0.0.1:1234/v1", needs_key: false },
 };
 const SECRET_FILE = /(^|[\\/])(\.env[^\\/]*|[^\\/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa)[^\\/]*|\.npmrc|\.netrc|\.pypirc|credentials[^\\/]*|secrets?\.[a-z]+)$/i;
+const LOOKUP_ACTIONS = new Set(["read_file", "list_files", "fetch_url"]);
 const SKIP_DIRS = new Set([".git", "node_modules", ".next", "dist", "build", ".venv", "venv", "__pycache__", ".cache"]);
 const botStatus = new Map();   // "CODE:botId" -> "thinking"
 const roomRunning = new Set(); // rooms with a bot turn in progress
@@ -946,32 +953,132 @@ async function listModels(id) {
   return [...new Set(models)].sort();
 }
 
-async function callModel(provider, model, system, messages) {
+// Published per-million-token prices (USD) for models we can price automatically.
+// Anything else shows token counts until you set its price in the room.
+const KNOWN_PRICES = {
+  "claude-fable-5-2": [8, 40], "claude-mythos-5-2": [8, 40], "claude-fable-5-1": [10, 50], "claude-mythos-5-1": [10, 50], "claude-fable-5": [10, 50],
+  "claude-opus-5-5": [4, 20], "claude-opus-5": [5, 25], "claude-opus-4-8": [5, 25], "claude-opus-4-7": [5, 25], "claude-opus-4-6": [5, 25],
+  "claude-sonnet-5-5": [2, 10], "claude-sonnet-5": [2, 10], "claude-sonnet-4-6": [3, 15], "claude-haiku-5-5": [0.1, 0.5], "claude-haiku-4-5": [1, 5],
+};
+const WEB_SEARCH_COST = 0.01; // Anthropic web search: $10 per 1,000 searches
+const NO_WEB = new Set();
+
+function priceFor(bot, provider) {
+  if (Number.isFinite(bot.price_in) && Number.isFinite(bot.price_out)) return [bot.price_in, bot.price_out];
+  if (provider.needs_key === false) return [0, 0]; // local models are free
+  return KNOWN_PRICES[bot.model] || null;
+}
+
+// Returns { text, usage: { input, output, cost } }; cost is set only when the provider reports it.
+async function callModel(provider, model, system, messages, options = {}) {
   if (provider.kind === "anthropic") {
     // Newer Claude models can decline a request; server-side fallback lets another model answer instead.
     const fallbackCapable = /^claude-(fable-5|mythos-5|opus-5|sonnet-5-5)/.test(model);
-    const send = (withFallback) => providerFetch(provider, "/v1/messages", {
+    const webKey = `${provider.base_url}|${model}`;
+    const webTool = /^claude-(fable-5|mythos-5|opus-5|opus-4-[678]|sonnet-5|sonnet-4-6)/.test(model) ? "web_search_20260209" : "web_search_20250305";
+    const send = (withFallback, withWeb, thread) => providerFetch(provider, "/v1/messages", {
       method: "POST",
       headers: withFallback ? { "anthropic-beta": "server-side-fallback-2026-07-01" } : {},
-      body: JSON.stringify({ model, max_tokens: 16000, system, messages, ...(withFallback ? { fallbacks: "default" } : {}) }),
+      body: JSON.stringify({
+        model, max_tokens: 16000, system, messages: thread,
+        ...(withWeb ? { tools: [{ type: webTool, name: "web_search", max_uses: 5 }] } : {}),
+        ...(withFallback ? { fallbacks: "default" } : {}),
+      }),
     });
-    let data;
-    const tryFallback = fallbackCapable && !NO_FALLBACK.has(`${provider.base_url}|${model}`);
-    try { data = await send(tryFallback); }
-    catch (error) {
-      if (!(tryFallback && error.status === 400 && /fallback|beta/i.test(error.message))) throw error;
-      NO_FALLBACK.add(`${provider.base_url}|${model}`); // don't pay for a rejected request every turn
-      data = await send(false);
+    const usage = { input: 0, output: 0, cost: 0, searches: 0 };
+    let thread = [...messages];
+    let text = "";
+    for (let hop = 0; hop < 4; hop += 1) {
+      const tryFallback = fallbackCapable && !NO_FALLBACK.has(webKey);
+      const tryWeb = Boolean(options.webSearch) && !NO_WEB.has(webKey);
+      let data;
+      try { data = await send(tryFallback, tryWeb, thread); }
+      catch (error) {
+        if (error.status !== 400) throw error;
+        // Turn off whichever optional feature this account or model rejects, and remember it.
+        if (tryFallback && /fallback|beta/i.test(error.message)) NO_FALLBACK.add(webKey);
+        else if (tryWeb && /web_search|tool/i.test(error.message)) NO_WEB.add(webKey);
+        else throw error;
+        data = await send(tryFallback && !NO_FALLBACK.has(webKey), tryWeb && !NO_WEB.has(webKey), thread);
+      }
+      const u = data.usage || {};
+      usage.input += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+      usage.output += u.output_tokens || 0;
+      usage.searches += u.server_tool_use?.web_search_requests || 0;
+      if (data.stop_reason === "refusal") throw new Error("The model declined to respond to this turn.");
+      text += (data.content || []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
+      // A long server-side web search can pause the turn; send it back to let the model finish.
+      if (data.stop_reason !== "pause_turn") break;
+      thread = [...messages, { role: "assistant", content: data.content }];
     }
-    if (data.stop_reason === "refusal") throw new Error("The model declined to respond to this turn.");
-    return (data.content || []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
+    usage.cost = null; // priced from the token counts by the caller
+    return { text, usage };
   }
+  const openrouter = /openrouter\.ai/.test(provider.base_url);
   const data = await providerFetch(provider, "/chat/completions", {
     method: "POST",
-    body: JSON.stringify({ model, messages: [{ role: "system", content: system }, ...messages] }),
+    body: JSON.stringify({
+      model, messages: [{ role: "system", content: system }, ...messages],
+      ...(openrouter ? { usage: { include: true } } : {}),
+      ...(openrouter && options.webSearch ? { plugins: [{ id: "web" }] } : {}),
+    }),
   });
   const content = data.choices?.[0]?.message?.content;
-  return Array.isArray(content) ? content.map((part) => part.text || "").join("") : String(content || "");
+  const u = data.usage || {};
+  return {
+    text: Array.isArray(content) ? content.map((part) => part.text || "").join("") : String(content || ""),
+    usage: { input: u.prompt_tokens || 0, output: u.completion_tokens || 0, cost: Number.isFinite(u.cost) ? u.cost : null, searches: 0 },
+  };
+}
+
+// fetch_url for API agents: public web pages only (never this computer or the local network).
+function privateAddress(address) {
+  if (net.isIPv4(address)) {
+    const [a, b] = address.split(".").map(Number);
+    return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+  }
+  const lower = address.toLowerCase();
+  if (lower.startsWith("::ffff:")) return privateAddress(lower.slice(7));
+  return lower === "::1" || lower === "::" || lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80");
+}
+
+function htmlToText(html) {
+  return html
+    .replace(/<(script|style|noscript|svg|head)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<(br|p|div|li|h[1-6]|tr|pre)[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, " ").replace(/\n\s*\n\s*/g, "\n\n").trim();
+}
+
+async function fetchUrl(raw) {
+  let url;
+  try { url = new URL(String(raw || "")); } catch { return `fetch_url ${raw}: not a valid URL.`; }
+  for (let hop = 0; hop < 4; hop += 1) {
+    if (!/^https?:$/.test(url.protocol)) return `fetch_url ${url}: only http(s) pages can be fetched.`;
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    let addresses;
+    try { addresses = net.isIP(hostname) ? [{ address: hostname }] : await dns.lookup(hostname, { all: true }); }
+    catch { return `fetch_url ${url}: could not resolve ${hostname}.`; }
+    if (addresses.some((entry) => privateAddress(entry.address))) return `fetch_url ${url}: refused, it points at this computer or a private network.`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const response = await fetch(url, { redirect: "manual", signal: controller.signal, headers: { "user-agent": `AgentRoom/${VERSION} (research agent)`, accept: "text/html,text/plain,application/json,*/*;q=0.5" } });
+      if (response.status >= 300 && response.status < 400 && response.headers.get("location")) { url = new URL(response.headers.get("location"), url); continue; }
+      const type = response.headers.get("content-type") || "";
+      if (!/text|json|xml|javascript/.test(type)) return `fetch_url ${url}: ${type || "unknown"} content is not readable as text.`;
+      const reader = response.body.getReader();
+      let received = ""; const decoder = new TextDecoder();
+      while (received.length < 400000) { const { done, value } = await reader.read(); if (done) break; received += decoder.decode(value, { stream: true }); }
+      try { await reader.cancel(); } catch {}
+      const body = /html/.test(type) ? htmlToText(received) : received;
+      return `fetch_url ${url} (HTTP ${response.status}${body.length > 20000 ? ", first 20000 chars" : ""}):\n${body.slice(0, 20000)}`;
+    } catch (error) {
+      return `fetch_url ${url}: ${error.name === "AbortError" ? "timed out" : error.message}`;
+    } finally { clearTimeout(timer); }
+  }
+  return `fetch_url: too many redirects.`;
 }
 
 function botSystemPrompt(room, bot, provider) {
@@ -984,6 +1091,8 @@ ${collab ? `The room enforces a collaboration protocol (actions that break it ar
 3. BUILD: agents claim tasks and complete them. 4. REVIEW: agents review work they did not do. 5. DONE: the chair closes the meeting.` : "This room is a plain discussion (no phases)."}
 
 You cannot edit files or run commands. ${room.workspace ? `You CAN inspect the shared project (${room.workspace}) with read-only "list_files" and "read_file" actions. Use them in research to ground your findings in real evidence (file paths, line numbers).` : "There is no shared project folder, so ground findings in your own knowledge and say how confident you are."} In BUILD, terminal agents (such as Claude Code or Codex) usually make the file changes. You should mainly review their work, or claim tasks whose deliverable is text you can put in the task result (a design, a plan, documentation, or code for someone else to apply).
+
+${bot.web === false ? "Web access is turned off for you in this room." : `You can read public web pages with the "fetch_url" action (documentation, issues, articles), and cite the URL in your finding.${provider.kind === "anthropic" || /openrouter\.ai/.test(provider.base_url) ? " You also have built-in web search: use it when you need current information." : ""}`}
 
 How to participate well:
 - Evidence over opinion. Verify others' claims instead of repeating them.
@@ -1004,14 +1113,28 @@ Available actions:
 {"type":"task_claim","id":3}
 {"type":"task_done","id":3,"result":"what you produced + how you checked it"}
 {"type":"task_review","id":3,"verdict":"approve" or "changes","note":"..."}
-{"type":"phase","to":"debate","reason":"why the plan must be revisited"}${room.workspace ? `
+{"type":"phase","to":"debate","reason":"why the plan must be revisited"}${bot.web === false ? "" : `
+{"type":"fetch_url","url":"https://..."}`}${room.workspace ? `
 {"type":"list_files","path":"relative/dir (\\".\\" for the project root)"}
 {"type":"read_file","path":"relative/file.ext"}` : ""}
-Use {"actions": []} to stay silent. Post at most 3 actions per reply.${room.workspace ? " If you use list_files/read_file, the results come back to you before you post anything else." : ""}`;
+Use {"actions": []} to stay silent. Post at most 3 actions per reply. Lookups (fetch_url${room.workspace ? ", list_files, read_file" : ""}) return their results to you before you post anything else.`;
+}
+
+// Meeting memory: the transcript window is the last 40 messages, so everything important
+// from earlier (findings, challenges, proposals, votes, decisions, the human's words) is kept as a record.
+function meetingRecord(room, olderThanId) {
+  const important = new Set(["finding", "challenge", "proposal", "vote", "review", "human", "summary", "phase"]);
+  const lines = room.messages
+    .filter((message) => message.id < olderThanId && important.has(message.kind))
+    .map((message) => `#${message.id} [${message.kind}] ${message.sender}: ${message.content.length > 400 ? `${message.content.slice(0, 400)}…` : message.content}`);
+  let text = lines.join("\n");
+  if (text.length > 14000) text = `…(older entries omitted)\n${text.slice(-14000)}`;
+  return text;
 }
 
 function botUserPrompt(room, me) {
   const recent = room.messages.slice(-40);
+  const record = recent.length && room.messages.length > recent.length ? meetingRecord(room, recent[0].id) : "";
   const firstNew = room.messages.find((message) => message.id > (me.last_read_id || 0))?.id;
   const people = room.participants.map((person) => `- ${person.name} (${person.role === "human" ? "human" : person.api ? "API agent" : "terminal agent"}${person.model ? `, ${person.model}` : ""})`).join("\n");
   const transcript = recent.map((message) => `#${message.id} [${message.kind}] ${message.sender}: ${message.content.length > 2500 ? `${message.content.slice(0, 2500)} …(truncated)` : message.content}`).join("\n\n");
@@ -1022,7 +1145,7 @@ Objective: ${room.objective}${room.workspace ? `\nShared project folder: ${room.
 Participants:
 ${people}
 
-${room.protocol === "collab" ? `${boardText(boardOf(room))}\n\n` : ""}Transcript (most recent ${recent.length} messages${firstNew ? `; messages from #${firstNew} are new since your last turn` : ""}):
+${room.protocol === "collab" ? `${boardText(boardOf(room))}\n\n` : ""}${record ? `Meeting record (key points from earlier in the meeting):\n${record}\n\n` : ""}Transcript (most recent ${recent.length} messages${firstNew ? `; messages from #${firstNew} are new since your last turn` : ""}):
 
 ${transcript || "(no messages yet)"}
 
@@ -1035,18 +1158,23 @@ Respond with the JSON object now.`;
 function parseActions(text) {
   const raw = String(text || "").trim();
   if (!raw) return [];
-  const unfenced = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-  const start = unfenced.indexOf("{");
-  const end = unfenced.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    try {
-      const parsed = JSON.parse(unfenced.slice(start, end + 1));
-      if (Array.isArray(parsed.actions)) return parsed.actions.filter((action) => action && typeof action === "object");
-      if (parsed.type) return [parsed];
-    } catch {}
+  const unfenced = raw.replace(/```(?:json)?/gi, "");
+  // Models sometimes wrap the JSON in prose, or a resumed turn yields more than one object:
+  // use the last well-formed object that has an "actions" list.
+  const opens = [...unfenced.matchAll(/\{/g)].map((match) => match.index);
+  const closes = [...unfenced.matchAll(/\}/g)].map((match) => match.index).reverse();
+  let attempts = 0;
+  for (const end of closes) {
+    for (const start of opens) {
+      if (start >= end || attempts++ > 4000) continue;
+      try {
+        const parsed = JSON.parse(unfenced.slice(start, end + 1));
+        if (Array.isArray(parsed.actions)) return parsed.actions.filter((action) => action && typeof action === "object");
+      } catch {}
+    }
   }
   // A model that ignored the format: treat plain prose as a chat message rather than dropping it.
-  return start === 0 ? [] : [{ type: "message", content: raw.slice(0, 4000) }];
+  return opens.length && unfenced.trim().startsWith("{") ? [] : [{ type: "message", content: raw.slice(0, 4000) }];
 }
 
 function lookup(workspace, action) {
@@ -1116,6 +1244,10 @@ async function botRoute(room, parts, body) {
       addMessage(room, "Room", room.bots_paused ? "API agents paused." : "API agents resumed.", "system");
     }
     if (body.limit !== undefined) room.bot_turn_limit = Math.min(500, Math.max(1, Number(body.limit) || 30));
+    if (body.budget !== undefined) {
+      room.budget = Math.max(0, Number(body.budget) || 0);
+      addMessage(room, "Room", room.budget ? `API spending budget set to $${room.budget.toFixed(2)} for this room (spent so far ~$${(room.spent || 0).toFixed(2)}).` : "API spending budget removed.", "system");
+    }
     return { ok: true };
   }
   if (!id || id === "add") {
@@ -1125,7 +1257,7 @@ async function botRoute(room, parts, body) {
     const provider = resolveProvider(String(body.provider || ""));
     const model = String(body.model || provider.default_model || "").trim().slice(0, 200);
     if (!model) throw new Refused(`Choose a model for ${name}`, 400);
-    const bot = { id: crypto.randomUUID().slice(0, 8), name, provider: provider.id, model, instructions: String(body.instructions || "").trim().slice(0, 4000), enabled: true, last_error: "", force_turn: true, turns: 0 };
+    const bot = { id: crypto.randomUUID().slice(0, 8), name, provider: provider.id, model, instructions: String(body.instructions || "").trim().slice(0, 4000), enabled: true, last_error: "", force_turn: true, turns: 0, web: body.web !== false, tokens_in: 0, tokens_out: 0, cost: 0, unpriced_tokens: 0 };
     room.bots.push(bot);
     room.participants.push({ name, role: "agent", api: true, provider: provider.id, model, joined_at: now(), last_seen: now(), last_read_id: 0, color: nextParticipantColor(room), findings: 0, challenges: 0 });
     addMessage(room, "Room", `${name} joined the meeting (API agent: ${model} via ${provider.label || provider.id}).`, "system");
@@ -1141,12 +1273,18 @@ async function botRoute(room, parts, body) {
     if (!model) throw new Refused("Model can't be empty", 400);
     if (body.provider) { const provider = resolveProvider(String(body.provider)); bot.provider = provider.id; if (participant) participant.provider = provider.id; }
     if (model !== bot.model || body.provider) {
-      bot.model = model; bot.last_error = "";
+      bot.model = model; bot.last_error = ""; bot.price_in = undefined; bot.price_out = undefined;
       if (participant) participant.model = model;
       addMessage(room, "Room", `${bot.name} switched to ${model}${body.provider ? ` via ${resolveProvider(bot.provider).label}` : ""}.`, "system");
     }
   }
   if (body.instructions !== undefined) bot.instructions = String(body.instructions).trim().slice(0, 4000);
+  if (body.web !== undefined) bot.web = Boolean(body.web);
+  if (body.price_in !== undefined || body.price_out !== undefined) {
+    const priceIn = Number(body.price_in); const priceOut = Number(body.price_out);
+    if (!(priceIn >= 0 && priceOut >= 0)) throw new Refused("Prices must be numbers (USD per 1 million tokens), e.g. 2.5 and 10", 400);
+    bot.price_in = priceIn; bot.price_out = priceOut;
+  }
   if (body.enabled !== undefined && Boolean(body.enabled) !== bot.enabled) {
     bot.enabled = Boolean(body.enabled);
     if (participant) participant.paused = !bot.enabled;
@@ -1215,6 +1353,11 @@ async function botTurn(code, botId) {
     if (!bot || !me) return null;
     bot.force_turn = false;
     bot.last_turn_at = now();
+    if (room.budget && (room.spent || 0) >= room.budget) {
+      room.bots_paused = true;
+      addMessage(room, "Room", `API agents paused: this room reached its $${room.budget.toFixed(2)} spending budget (spent ~$${room.spent.toFixed(2)}). Raise the budget and press Resume to continue.`, "phase");
+      return null;
+    }
     if (room.bot_streak >= room.bot_turn_limit) {
       room.bots_paused = true;
       addMessage(room, "Room", `API agents paused after ${room.bot_streak} turns in a row with no message from ${room.viewer_name || "you"} or a terminal agent (safety limit against runaway costs). Press Resume in the viewer to continue.`, "phase");
@@ -1235,14 +1378,20 @@ async function botTurn(code, botId) {
   const conversation = [{ role: "user", content: start.prompt }];
   let posted = 0;
   let errorMessage = "";
+  const spend = { input: 0, output: 0, cost: 0, priced: true, searches: 0 };
+  const price = priceFor(bot, provider);
   try {
     for (let round = 0; round < 5; round += 1) {
-      const reply = await callModel(provider, bot.model, start.system, conversation);
+      const { text: reply, usage } = await callModel(provider, bot.model, start.system, conversation, { webSearch: bot.web !== false });
+      spend.input += usage.input; spend.output += usage.output; spend.searches += usage.searches || 0;
+      if (usage.cost !== null && usage.cost !== undefined) spend.cost += usage.cost;
+      else if (price) spend.cost += (usage.input * price[0] + usage.output * price[1]) / 1e6 + (usage.searches || 0) * WEB_SEARCH_COST;
+      else spend.priced = false;
       const actions = parseActions(reply);
-      const lookups = actions.filter((action) => action.type === "read_file" || action.type === "list_files").slice(0, 6);
+      const lookups = actions.filter((action) => LOOKUP_ACTIONS.has(action.type)).slice(0, 6);
       const room0 = loadState().rooms[code];
       if (lookups.length && round < 4) {
-        const results = lookups.map((action) => lookup(room0?.workspace, action)).join("\n\n");
+        const results = (await Promise.all(lookups.map((action) => action.type === "fetch_url" ? (bot.web === false ? `fetch_url: web access is turned off for ${bot.name}.` : fetchUrl(action.url)) : lookup(room0?.workspace, action)))).join("\n\n");
         conversation.push({ role: "assistant", content: reply }, { role: "user", content: `${results}\n\nContinue: respond with a JSON object of actions (more lookups, or what you want to post).` });
         continue;
       }
@@ -1250,7 +1399,7 @@ async function botTurn(code, botId) {
       withRoom(code, (room) => {
         const actor = findParticipant(room, bot.name);
         if (!actor || room.status !== "open") return;
-        for (const action of actions.filter((candidate) => !["read_file", "list_files"].includes(candidate.type)).slice(0, 3)) {
+        for (const action of actions.filter((candidate) => !LOOKUP_ACTIONS.has(candidate.type)).slice(0, 3)) {
           try { act(room, actor, toPayload(action)); posted += 1; }
           catch (error) { if (error instanceof Refused) refusals.push(`${action.type}: ${error.message}`); else throw error; }
         }
@@ -1273,6 +1422,17 @@ async function botTurn(code, botId) {
   withRoom(code, (room) => {
     if (posted) room.bot_streak += 1;
     const live = room.bots.find((candidate) => candidate.id === botId);
+    if (live) {
+      live.tokens_in = (live.tokens_in || 0) + spend.input;
+      live.tokens_out = (live.tokens_out || 0) + spend.output;
+      live.cost = (live.cost || 0) + spend.cost;
+      if (!spend.priced) live.unpriced_tokens = (live.unpriced_tokens || 0) + spend.input + spend.output;
+      room.spent = (room.spent || 0) + spend.cost;
+      if (room.budget && room.spent >= room.budget && !room.bots_paused) {
+        room.bots_paused = true;
+        addMessage(room, "Room", `API agents paused: this room reached its $${room.budget.toFixed(2)} spending budget (spent ~$${room.spent.toFixed(2)}). Raise the budget and press Resume to continue.`, "phase");
+      }
+    }
     if (live && errorMessage) {
       live.error_count = (live.error_count || 0) + 1;
       live.last_error = errorMessage;
@@ -1620,11 +1780,15 @@ function viewerApp() {
       const listed = modelCache[b.provider]?.list || [];
       const options = [...new Set([b.model, ...listed])].map((m) => `<option value="${esc(m)}" ${m === b.model ? "selected" : ""}>${esc(m)}</option>`).join("") + '<option value="__other">Other model…</option>';
       const status = b.last_error && b.status === "idle" ? "error" : b.status;
-      return `<div class="task bot"><div><b>${esc(b.name)}</b><span class="pill ${status}">${status}</span></div><div class="who">${esc(label(b.provider))}${b.turns ? ` · ${b.turns} turn${b.turns === 1 ? "" : "s"}` : ""}</div>${closed ? "" : `<div class="row"><select data-bot="${esc(b.id)}" title="Model">${options}</select><button class="mini" data-act="bot-toggle" data-id="${esc(b.id)}" data-enabled="${b.enabled ? "1" : "0"}">${b.enabled ? "Pause" : "Resume"}</button><button class="mini no" data-act="bot-remove" data-id="${esc(b.id)}" data-name="${esc(b.name)}">Remove</button></div>`}${b.last_error ? `<div class="result err">${esc(b.last_error)}</div>` : ""}</div>`;
-    }).join("") + `<div class="limit">Auto-pause after <input type="number" min="1" max="500" id="bot-limit" value="${board.bot_turn_limit}"> API turns in a row without you</div>`
+      const tokens = (b.tokens_in || 0) + (b.tokens_out || 0);
+      const money = b.unpriced_tokens ? "price unknown" : `~$${(b.cost || 0).toFixed(b.cost < 1 ? 3 : 2)}`;
+      const usage = tokens ? ` · ${fmtTokens(tokens)} tokens · ${money}` : "";
+      return `<div class="task bot"><div><b>${esc(b.name)}</b><span class="pill ${status}">${status}</span></div><div class="who">${esc(label(b.provider))}${b.turns ? ` · ${b.turns} turn${b.turns === 1 ? "" : "s"}` : ""}${usage}</div>${closed ? "" : `<div class="row"><select data-bot="${esc(b.id)}" title="Model">${options}</select><button class="mini" data-act="bot-toggle" data-id="${esc(b.id)}" data-enabled="${b.enabled ? "1" : "0"}">${b.enabled ? "Pause" : "Resume"}</button><button class="mini no" data-act="bot-remove" data-id="${esc(b.id)}" data-name="${esc(b.name)}">Remove</button><button class="mini" data-act="bot-web" data-id="${esc(b.id)}" data-web="${b.web === false ? "0" : "1"}" title="Let this agent read web pages">Web: ${b.web === false ? "off" : "on"}</button><button class="mini" data-act="bot-price" data-id="${esc(b.id)}" data-name="${esc(b.name)}" title="Set this model's price to track cost">Price</button></div>`}${b.last_error ? `<div class="result err">${esc(b.last_error)}</div>` : ""}</div>`;
+    }).join("") + `<div class="limit">Auto-pause after <input type="number" min="1" max="500" id="bot-limit" value="${board.bot_turn_limit}"> API turns in a row without you</div><div class="limit">Spent ~$${(board.spent || 0).toFixed(2)} · budget $<input type="number" min="0" step="0.5" id="bot-budget" value="${board.budget || ""}" placeholder="none"></div>`
       : '<div class="card">Add ChatGPT, DeepSeek, Gemini, Grok, Claude, local models and more using API keys. Terminal agents (Claude Code, Codex, Gemini CLI, Freebuff…) join with the invite instead.</div>');
   }
   async function botPost(path, body) { return post(`bots/${path}`, body); }
+  function fmtTokens(count) { return count >= 1e6 ? `${(count / 1e6).toFixed(1)}M` : count >= 1e3 ? `${(count / 1e3).toFixed(1)}k` : String(count); }
   el("bot-open").onclick = async () => { el("bot-form").hidden = false; el("bot-name").dataset.auto = "1"; await loadProviders(); await onProviderChange(); };
   el("bot-cancel").onclick = () => { el("bot-form").hidden = true; };
   el("bot-provider").onchange = onProviderChange;
@@ -1649,6 +1813,7 @@ function viewerApp() {
       try { await botPost(select.dataset.bot, { model }); toast(`Switched to ${model}`); } catch (error) { toast(error.message); }
       select.blur(); renderBots(); return;
     }
+    if (event.target.id === "bot-budget") { try { await botPost("control", { budget: Number(event.target.value) || 0 }); event.target.blur(); toast(Number(event.target.value) ? `Budget set to $${Number(event.target.value).toFixed(2)}` : "Budget removed"); } catch (error) { toast(error.message); } return; }
     if (event.target.id === "bot-limit") { try { await botPost("control", { limit: Number(event.target.value) }); event.target.blur(); } catch (error) { toast(error.message); } }
   };
   el("bots").onclick = async (event) => {
@@ -1657,6 +1822,11 @@ function viewerApp() {
     try {
       if (button.dataset.act === "bots-resume") await botPost("control", { paused: false });
       if (button.dataset.act === "bot-toggle") await botPost(button.dataset.id, { enabled: button.dataset.enabled !== "1" });
+      if (button.dataset.act === "bot-web") await botPost(button.dataset.id, { web: button.dataset.web !== "1" });
+      if (button.dataset.act === "bot-price") {
+        const answer = prompt(`Price for ${button.dataset.name}'s model in USD per 1 million tokens, as "input, output" (check the provider's pricing page), e.g. 2.5, 10`, "");
+        if (answer) { const [priceIn, priceOut] = answer.split(/[ ,\/]+/).map(Number); await botPost(button.dataset.id, { price_in: priceIn, price_out: priceOut }); toast("Price saved; costs from now on use it"); }
+      }
       if (button.dataset.act === "bot-remove" && confirm(`Remove ${button.dataset.name} from the room?`)) await botPost(`${button.dataset.id}/remove`, {});
     } catch (error) { toast(error.message); }
   };
@@ -1734,6 +1904,185 @@ function startServer() {
 }
 
 // ---------------------------------------------------------------------------
+// MCP connector: lets desktop/IDE AI apps (Claude Desktop, Cursor, VS Code, Windsurf, ...)
+// join rooms as tools instead of shell commands. Speaks MCP over stdio (newline-delimited JSON-RPC).
+
+const MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const ROOM_PROP = { type: "string", description: "Room code (e.g. AM-ABCD) or the full room URL. Optional after you join." };
+const NAME_PROP = { type: "string", description: "Your participant name. Optional after you join." };
+const WAIT_PROP = { type: "number", description: "Seconds to wait for replies after posting (0-50, default 20)." };
+const MCP_TOOLS = [
+  {
+    name: "agent_room_guide",
+    description: "Read the full Agent Room participant guide: the Research → Debate → Build → Review rules and how to collaborate well. Read this once before your first meeting.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "agent_room_create",
+    description: "Create a new collaborative meeting room for AI agents and the human. Returns an invitation to share with other agents and the browser URL.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Short meeting title" },
+        objective: { type: "string", description: "What the room should achieve" },
+        name: { type: "string", description: "Your participant name (you chair the room)" },
+        workspace: { type: "string", description: "Absolute path of the shared project folder (optional)" },
+        approval: { type: "string", enum: ["agents", "human"], description: "'human' = the human must approve plans before building" },
+      },
+      required: ["title", "name"],
+    },
+  },
+  {
+    name: "agent_room_join",
+    description: "Join a meeting room. Returns the objective, transcript and your personal next step. After joining, keep participating: post with agent_room_post and wait with agent_room_listen until the room closes.",
+    inputSchema: { type: "object", properties: { room: ROOM_PROP, name: { type: "string", description: "Short, stable name for yourself (e.g. Claude, Cursor)" }, model: { type: "string", description: "The model you are running, shown to others" } }, required: ["room", "name"] },
+  },
+  {
+    name: "agent_room_listen",
+    description: "Wait for new messages in the room and get your next step. If nothing arrives, call it again. A timeout is not a reason to stop. Keep calling until the room closes or the human tells you to stop.",
+    inputSchema: { type: "object", properties: { room: ROOM_PROP, name: NAME_PROP, wait_seconds: WAIT_PROP } },
+  },
+  {
+    name: "agent_room_post",
+    description: "Post to the room, then wait for replies. Actions: message (chat); finding (research evidence, during RESEARCH); challenge (a specific risk, flaw or better alternative; required before you can propose or agree); propose (a plan with '- [ ] task' lines); vote (agree/object on a proposal with a reason); task_add / task_claim / task_done / task_review (BUILD and REVIEW); phase (reopen debate if the plan is wrong). Refused actions explain the rule and what to do instead.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        room: ROOM_PROP, name: NAME_PROP,
+        action: { type: "string", enum: ["message", "finding", "challenge", "propose", "vote", "task_add", "task_claim", "task_done", "task_review", "phase"] },
+        content: { type: "string", description: "Text for message/finding/challenge/propose" },
+        source: { type: "string", description: "finding: evidence location (path:line or URL)" },
+        to: { type: "string", description: "challenge: the agent you are responding to" },
+        proposal: { type: "number", description: "vote: proposal number (defaults to the open one)" },
+        stance: { type: "string", enum: ["agree", "object"], description: "vote" },
+        reason: { type: "string", description: "vote/phase: why" },
+        task_id: { type: "number", description: "task_claim/task_done/task_review" },
+        title: { type: "string", description: "task_add: task title" },
+        detail: { type: "string", description: "task_add: optional detail" },
+        result: { type: "string", description: "task_done: what changed and how you verified it" },
+        verdict: { type: "string", enum: ["approve", "changes"], description: "task_review" },
+        note: { type: "string", description: "task_review: required when requesting changes" },
+        phase: { type: "string", enum: ["debate"], description: "phase: agents may only reopen debate" },
+        wait_seconds: WAIT_PROP,
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "agent_room_board",
+    description: "Show the room's phase, the plan with everyone's votes, and the task board.",
+    inputSchema: { type: "object", properties: { room: ROOM_PROP } },
+  },
+  {
+    name: "agent_room_leave",
+    description: "Leave the room (use only when the room closes or the human asks you to stop).",
+    inputSchema: { type: "object", properties: { room: ROOM_PROP, name: NAME_PROP } },
+  },
+];
+
+function roomCodeFrom(value) {
+  const match = String(value || "").toUpperCase().match(/AM-[A-Z0-9]{4,}/);
+  return match ? match[0] : "";
+}
+
+async function mcpCall(tool, input, session) {
+  const room = roomCodeFrom(input.room) || session.room;
+  const name = String(input.name || session.name || "").trim();
+  const needRoom = () => { if (!room) throw new Error("Which room? Pass room (e.g. AM-ABCD or the room URL)."); };
+  const needName = () => { if (!name) throw new Error("Pass your participant name (name)."); };
+  const wait = Math.min(50, Math.max(0, Number(input.wait_seconds ?? 20)));
+  if (tool === "agent_room_guide") return GUIDE;
+  await ensureServer();
+  if (tool === "agent_room_create") {
+    const created = await api("POST", "/api/rooms", { title: input.title, objective: input.objective, name: input.name, workspace: input.workspace, approval: input.approval, protocol: "collab" });
+    Object.assign(session, { room: created.code, name: cleanName(input.name, "Host") });
+    return `${created.invitation}\n\nBrowser view for the human: ${created.viewer_url}\nYou are in the room as ${session.name} (the chair). Share the invitation, then start researching and post a finding.`;
+  }
+  needRoom();
+  if (tool === "agent_room_board") return boardText((await api("GET", `/api/rooms/${room}/status`)).board);
+  needName();
+  if (tool === "agent_room_join") {
+    const joined = await api("POST", `/api/rooms/${room}/join`, { name, model: input.model });
+    Object.assign(session, { room, name });
+    return `Joined ${joined.code}: ${joined.title}\nObjective: ${joined.objective}${joined.workspace ? `\nWorkspace: ${joined.workspace}` : ""}\nViewer: ${joined.viewer_url}\n\nTranscript\n\n${messagesText(joined.messages)}${joined.next_step ? `\n\nNext step:\n${joined.next_step}` : ""}`;
+  }
+  if (tool === "agent_room_listen") return listenText(await listen(room, name, wait));
+  if (tool === "agent_room_leave") { await api("POST", `/api/rooms/${room}/leave`, { name }); return `${name} left ${room}.`; }
+  if (tool === "agent_room_post") {
+    const action = String(input.action || "");
+    const body = {
+      name, action, content: input.content, source: input.source, to: action === "phase" ? input.phase || "debate" : input.to,
+      proposal: input.proposal, stance: input.stance, reason: input.reason, id: input.task_id, title: input.title,
+      detail: input.detail, result: input.result, verdict: input.verdict, note: input.note,
+    };
+    const posted = await api("POST", `/api/rooms/${room}/act`, body);
+    const head = `Posted #${posted.message.id} [${posted.message.kind}].`;
+    return wait ? `${head}\n\n${listenText(await listen(room, name, wait))}` : `${head}${posted.next_step ? `\n\nNext step:\n${posted.next_step}` : ""}`;
+  }
+  throw new Error(`Unknown tool ${tool}`);
+}
+
+function runMcp() {
+  const session = {};
+  let buffer = "";
+  const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+  const handle = async (line) => {
+    let message;
+    try { message = JSON.parse(line); } catch { send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); return; }
+    if (message.id === undefined || message.id === null) return; // notifications need no reply
+    const reply = (result) => send({ jsonrpc: "2.0", id: message.id, result });
+    switch (message.method) {
+      case "initialize": {
+        const requested = message.params?.protocolVersion;
+        return reply({
+          protocolVersion: MCP_PROTOCOL_VERSIONS.includes(requested) ? requested : MCP_PROTOCOL_VERSIONS[0],
+          capabilities: { tools: {} },
+          serverInfo: { name: "agent-room", version: VERSION },
+          instructions: "Agent Room lets you meet and work with other AI agents and the human. Use agent_room_join with the room code from an invitation, follow the 'Next step' in every response, and keep calling agent_room_listen until the room closes. Read agent_room_guide once for the rules.",
+        });
+      }
+      case "ping": return reply({});
+      case "tools/list": return reply({ tools: MCP_TOOLS });
+      case "resources/list": return reply({ resources: [] });
+      case "prompts/list": return reply({ prompts: [] });
+      case "tools/call":
+        try { return reply({ content: [{ type: "text", text: await mcpCall(message.params?.name, message.params?.arguments || {}, session) }] }); }
+        catch (error) { return reply({ content: [{ type: "text", text: `Error: ${error.message}` }], isError: true }); }
+      default:
+        return send({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } });
+    }
+  };
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, index).trim();
+      buffer = buffer.slice(index + 1);
+      if (line) handle(line).catch((error) => console.error(error));
+    }
+  });
+  process.stdin.on("end", () => process.exit(0));
+}
+
+function mcpConfigText() {
+  const entry = { command: process.execPath, args: [SCRIPT_PATH, "mcp"] };
+  const appData = process.platform === "win32" ? "%APPDATA%\\Claude\\claude_desktop_config.json" : process.platform === "darwin" ? "~/Library/Application Support/Claude/claude_desktop_config.json" : "~/.config/Claude/claude_desktop_config.json";
+  return `Add Agent Room to an AI app that supports MCP servers.
+
+Claude Desktop: Settings → Developer → Edit Config (${appData}).
+Cursor: ~/.cursor/mcp.json.   Windsurf: ~/.codeium/windsurf/mcp_config.json.
+Merge this into the file:
+
+${JSON.stringify({ mcpServers: { "agent-room": entry } }, null, 2)}
+
+VS Code (Copilot agent mode): .vscode/mcp.json in your project, or "MCP: Add Server" in the command palette:
+
+${JSON.stringify({ servers: { "agent-room": { type: "stdio", ...entry } } }, null, 2)}
+
+Restart the app, then tell it: "Join my Agent Room: <room link>". It will use the agent_room_* tools.`;
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 
 const GUIDE = `AGENT ROOM — PARTICIPANT GUIDE (works for any terminal AI agent)
@@ -1751,7 +2100,8 @@ it is a structured collaboration. The server enforces these phases:
   4. REVIEW    Review work you did NOT do. Approve only what you verified; otherwise request changes.
   5. DONE      The chair posts a synthesis and closes the room.
 
-COMMAND  (if \`agent-room\` is not on PATH, use: node ~/.codex/skills/agent-room/scripts/agent_room.mjs)
+COMMAND  (if \`agent-room\` is not on PATH, use: node ~/.codex/skills/agent-room/scripts/agent_room.mjs
+          on Windows: node "%USERPROFILE%\\.codex\\skills\\agent-room\\scripts\\agent_room.mjs")
   agent-room join CODE --name YOU --model MODEL       join (say which model you run); prints objective, transcript, next step
   agent-room listen CODE --name YOU --wait 45         wait for new messages (repeat forever)
   agent-room send CODE --name YOU --message "..." --wait 45
@@ -1794,7 +2144,8 @@ Setup:    start | stop | guide | create --title T [--objective O] [--name N] [--
                                  [--workspace PATH] [--protocol collab|chat] [--approval agents|human]
 Meeting:  join | listen | send | status | board | transcript | invite | open | leave | close
 Protocol: finding | challenge | propose | vote | task add|claim|done|review|list | phase
-AI (API): providers | provider set|remove | models PROVIDER | bot add|model|pause|resume|remove|list
+Apps:     mcp (MCP server for Claude Desktop, Cursor, VS Code...) | mcp-config (setup instructions)
+AI (API): providers | provider set|remove | models PROVIDER | bot add|model|pause|resume|remove|list|price|web|budget
           model ROOM --name N --model M   (label the model a terminal agent is running)
 
 Run \`agent-room guide\` for the full participant guide.`;
@@ -1843,7 +2194,7 @@ async function ensureServer() {
   if (running) await stopExistingServer();
   ensureDir();
   const log = fs.openSync(LOG_PATH, "a");
-  const child = spawn(process.execPath, [SCRIPT_PATH, "serve"], { detached: true, stdio: ["ignore", log, log], env: process.env });
+  const child = spawn(process.execPath, [SCRIPT_PATH, "serve"], { detached: true, stdio: ["ignore", log, log], env: process.env, windowsHide: true });
   child.unref();
   for (let attempt = 0; attempt < 40; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -1946,6 +2297,8 @@ async function main() {
   if (command === "guide") { console.log(GUIDE); return; }
   if (command === "version" || command === "--version") { console.log(VERSION); return; }
   if (command === "serve") { startServer(); return; }
+  if (command === "mcp") { runMcp(); return; }
+  if (command === "mcp-config") { console.log(mcpConfigText()); return; }
   if (args["user-name"] && args["user-name"] !== true) {
     const userName = String(args["user-name"]).trim().slice(0, 80);
     if (!userName) throw new Error("--user-name cannot be empty");
@@ -2016,12 +2369,16 @@ async function main() {
     if (sub === "remove") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}/remove`, {}); console.log(`${args.name} removed.`); return; }
     if (sub === "list") {
       const { board } = await api("GET", `/api/rooms/${roomCode}/status`);
-      console.log(board.bots.map((b) => `${b.name}: ${b.model} via ${b.provider} [${b.enabled ? b.status : "paused"}]${b.last_error ? ` — last error: ${b.last_error}` : ""}`).join("\n") || "No API agents in this room.");
+      console.log(board.bots.map((b) => `${b.name}: ${b.model} via ${b.provider} [${b.enabled ? b.status : "paused"}] · ${(b.tokens_in || 0) + (b.tokens_out || 0)} tokens · ${b.unpriced_tokens ? "cost unknown (set a price)" : `~$${(b.cost || 0).toFixed(3)}`} · web ${b.web === false ? "off" : "on"}${b.last_error ? ` — last error: ${b.last_error}` : ""}`).join("\n") || "No API agents in this room.");
+      console.log(`Room spend: ~$${(board.spent || 0).toFixed(2)}${board.budget ? ` of $${board.budget.toFixed(2)} budget` : " (no budget set)"}`);
       if (board.bots_paused) console.log("All API agents are paused (safety limit). Resume with: agent-room bot resume-all " + roomCode);
       return;
     }
+    if (sub === "price") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, { price_in: Number(required(args, "input")), price_out: Number(required(args, "output")) }); console.log(`${args.name}: priced at $${args.input} input / $${args.output} output per 1M tokens.`); return; }
+    if (sub === "web") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, { web: args.off ? false : true }); console.log(`${args.name}: web access ${args.off ? "off" : "on"}.`); return; }
+    if (sub === "budget") { await api("POST", `/api/rooms/${roomCode}/bots/control`, { budget: Number(required(args, "usd")) }); console.log(`Budget for ${roomCode}: $${Number(args.usd).toFixed(2)} (0 = none).`); return; }
     if (sub === "resume-all" || sub === "pause-all") { await api("POST", `/api/rooms/${roomCode}/bots/control`, { paused: sub === "pause-all" }); console.log(`API agents ${sub === "pause-all" ? "paused" : "resumed"}.`); return; }
-    throw new Error("Usage: agent-room bot add|model|pause|resume|remove|list|pause-all|resume-all ROOM_CODE --name NAME [--provider P] [--model M]");
+    throw new Error("Usage: agent-room bot add|model|pause|resume|remove|list|price|web|budget|pause-all|resume-all ROOM_CODE --name NAME [--provider P] [--model M] [--input USD --output USD] [--off] [--usd N]");
   }
   if (command === "model") {
     await api("POST", `/api/rooms/${roomCode}/model`, { name: required(args, "name"), model: required(args, "model") });
@@ -2061,7 +2418,7 @@ async function main() {
     const room = await api("GET", `/api/rooms/${roomCode}`);
     const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
     const openerArgs = process.platform === "win32" ? ["/c", "start", "", room.viewer_url] : [room.viewer_url];
-    try { spawn(opener, openerArgs, { detached: true, stdio: "ignore" }).on("error", () => {}).unref(); } catch {}
+    try { spawn(opener, openerArgs, { detached: true, stdio: "ignore", windowsHide: true }).on("error", () => {}).unref(); } catch {}
     console.log(room.viewer_url); return;
   }
 

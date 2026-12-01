@@ -1,0 +1,281 @@
+// Agent Room test suite. Run with: node --test tests/
+// Zero dependencies: each test starts its own server on a free port with a throwaway data folder,
+// and a fake model provider that speaks the OpenAI-compatible and Anthropic APIs.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SCRIPT = path.join(ROOT, "scripts", "agent_room.mjs");
+const envs = [];
+let nextPort = 21000 + Math.floor(Math.random() * 20000);
+
+function makeEnv() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-room-test-"));
+  const env = { ...process.env, AGENT_ROOM_HOME: home, AGENT_ROOM_PORT: String(nextPort++) };
+  envs.push(env);
+  // Async so fake providers running in this same process can keep answering.
+  const cli = (...args) => new Promise((resolve, reject) => {
+    execFile(process.execPath, [SCRIPT, ...args], { env, encoding: "utf8", timeout: 60000 }, (error, stdout, stderr) => {
+      if (error) { error.stderr = stderr; reject(error); } else resolve(stdout);
+    });
+  });
+  const cliFail = async (...args) => {
+    try { await cli(...args); } catch (error) { return String(error.stderr || error.message); }
+    throw new Error(`expected failure: ${args.join(" ")}`);
+  };
+  const base = `http://127.0.0.1:${env.AGENT_ROOM_PORT}`;
+  const api = async (method, endpoint, body, headers = {}) => {
+    const response = await fetch(base + endpoint, { method, headers: { ...(body ? { "content-type": "application/json" } : {}), ...headers }, body: body ? JSON.stringify(body) : undefined });
+    return { status: response.status, data: await response.json().catch(() => ({})) };
+  };
+  const create = async (...extra) => (await cli("create", "--title", "Test", "--name", "Host", ...extra)).match(/AM-[A-Z0-9]+/)[0];
+  return { env, home, cli, cliFail, api, base, create };
+}
+
+async function waitFor(check, label, timeout = 40000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const value = await check();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  throw new Error(`timed out waiting for: ${label}`);
+}
+
+// A fake model provider. `behaviour(kind, request)` returns the actions a model would reply with.
+function startMockProvider(behaviour) {
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    let raw = ""; for await (const chunk of req) raw += chunk;
+    const send = (status, value) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
+    const body = raw ? JSON.parse(raw) : {};
+    if (req.method === "GET") return send(200, { data: [{ id: "model-a" }, { id: "model-b" }] });
+    if (req.url === "/v1/messages") {
+      requests.push({ kind: "anthropic", headers: req.headers, body });
+      const result = behaviour("anthropic", body, requests);
+      if (result.status) return send(result.status, result.body);
+      return send(200, { content: [{ type: "thinking", thinking: "" }, { type: "text", text: JSON.stringify(result) }], stop_reason: result.stop_reason || "end_turn", usage: { input_tokens: 1000, output_tokens: 200, server_tool_use: result.searches ? { web_search_requests: result.searches } : undefined } });
+    }
+    if (req.url === "/chat/completions") {
+      requests.push({ kind: "openai", headers: req.headers, body });
+      const result = behaviour("openai", body, requests);
+      if (result.status) return send(result.status, result.body);
+      return send(200, { choices: [{ message: { content: "```json\n" + JSON.stringify(result) + "\n```" } }], usage: { prompt_tokens: 500, completion_tokens: 100 } });
+    }
+    send(404, {});
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ url: `http://127.0.0.1:${server.address().port}`, requests, close: () => server.close() })));
+}
+
+const promptOf = (kind, body) => kind === "anthropic" ? body.messages[0].content : body.messages[1].content;
+const lastOf = (kind, body) => { const list = kind === "anthropic" ? body.messages : body.messages.slice(1); const last = list[list.length - 1]; return typeof last.content === "string" ? last.content : ""; };
+const stepOf = (prompt) => prompt.slice(prompt.indexOf("Your next step:"));
+
+after(() => {
+  for (const env of envs) {
+    try { execFileSync(process.execPath, [SCRIPT, "stop"], { env, timeout: 15000 }); } catch {}
+  }
+});
+
+test("collaboration protocol enforces research, pushback, consensus and cross-review", async () => {
+  const { cli, cliFail, create } = makeEnv();
+  const code = await create();
+  await cli("join", code, "--name", "Builder");
+  assert.match(await cliFail("propose", code, "--name", "Host", "--message", "plan"), /aren't allowed during RESEARCH/);
+  await cli("finding", code, "--name", "Host", "--message", "evidence A");
+  assert.match(await cli("finding", code, "--name", "Builder", "--message", "evidence B"), /PHASE 2\/4 · DEBATE/);
+  assert.match(await cliFail("propose", code, "--name", "Host", "--message", "plan"), /challenge/);
+  await cli("challenge", code, "--name", "Host", "--message", "risk");
+  await cli("propose", code, "--name", "Host", "--message", "Plan\n- [ ] first task\n- [ ] second task");
+  assert.match(await cliFail("vote", code, "--name", "Builder", "--agree", "--reason", "ok"), /must post at least one `challenge`/);
+  await cli("challenge", code, "--name", "Builder", "--message", "concern");
+  await cli("vote", code, "--name", "Builder", "--agree", "--reason", "concern addressed");
+  assert.match(await cli("board", code), /Phase: BUILD[\s\S]*T1 \[open\] first task[\s\S]*T2 \[open\] second task/);
+  await cli("task", "claim", code, "--name", "Builder", "--id", "1");
+  assert.match(await cliFail("task", "claim", code, "--name", "Host", "--id", "1"), /claimed/);
+  await cli("task", "done", code, "--name", "Builder", "--id", "1", "--result", "done");
+  assert.match(await cliFail("task", "review", code, "--name", "Builder", "--id", "1", "--approve"), /can't review your own/);
+  await cli("task", "claim", code, "--name", "Host", "--id", "2");
+  await cli("task", "done", code, "--name", "Host", "--id", "2", "--result", "done");
+  await cli("task", "review", code, "--name", "Host", "--id", "1", "--approve");
+  await cli("task", "review", code, "--name", "Builder", "--id", "2", "--approve");
+  assert.match(await cli("board", code), /Phase: DONE/);
+  assert.match(await cli("close", code, "--name", "Host", "--summary", "shipped"), /Closed/);
+});
+
+test("rooms from older versions keep plain chat behaviour", async () => {
+  const { home, cli, cliFail } = makeEnv();
+  fs.writeFileSync(path.join(home, "rooms.json"), JSON.stringify({ rooms: { "AM-OLD1": { code: "AM-OLD1", title: "Old", objective: "o", status: "open", created_by: "A", viewer_name: "U", created_at: "2025-01-01T00:00:00Z", updated_at: "2025-01-01T00:00:00Z", participants: [{ name: "A", role: "agent", joined_at: "x", last_read_id: 1 }], messages: [{ id: 1, sender: "Room", content: "c", kind: "system", created_at: "2025-01-01T00:00:00Z" }], next_message_id: 2, summary: "", addressed_only: false } } }));
+  assert.match(await cli("join", "AM-OLD1", "--name", "B"), /Protocol: plain chat/);
+  await cli("send", "AM-OLD1", "--name", "B", "--message", "hi");
+  assert.match(await cliFail("propose", "AM-OLD1", "--name", "B", "--message", "x"), /plain chat protocol/);
+});
+
+test("server only accepts requests from this computer and never returns keys", async () => {
+  const { cli, api, create } = makeEnv();
+  const code = await create();
+  await cli("provider", "set", "openai", "--key", "sk-secret-value");
+  assert.equal((await api("POST", `/api/rooms/${code}/bots/control`, { paused: true }, { origin: "https://evil.example" })).status, 403);
+  const formPost = await fetch(`http://127.0.0.1:${(await api("GET", "/api/health")).data.url.split(":").pop()}/api/rooms/${code}/bots/control`, { method: "POST", headers: { "content-type": "text/plain" }, body: "{}" });
+  assert.equal(formPost.status, 403);
+  const providers = await api("GET", "/api/providers");
+  assert.equal(providers.status, 200);
+  assert.ok(!JSON.stringify(providers.data).includes("sk-secret-value"));
+  assert.equal(providers.data.providers.find((p) => p.id === "openai").has_key, true);
+});
+
+test("API agents from different providers research, debate and agree; usage and cost are tracked", async () => {
+  const mock = await startMockProvider((kind, body) => {
+    const prompt = promptOf(kind, body); const last = lastOf(kind, body); const step = stepOf(prompt);
+    const me = (kind === "anthropic" ? body.system : body.messages[0].content).match(/You are (\w+),/)[1];
+    if (/^read_file/.test(last)) return { actions: [{ type: "finding", content: `${me} read the README`, source: "README.md:1" }] };
+    if (/RESEARCH/.test(step) && /investigate the objective yourself/.test(step)) return { actions: [{ type: "read_file", path: "README.md" }] };
+    if (/DEBATE/.test(step) && /must post at least one `challenge`/.test(step)) return { actions: [{ type: "challenge", content: `${me} challenges` }] };
+    const proposal = step.match(/Open proposal P(\d+)/);
+    if (proposal && /You have not voted/.test(step)) return { actions: [{ type: "vote", proposal: Number(proposal[1]), stance: "agree", reason: "ok" }] };
+    if (/No plan is on the table/.test(step) && me === "GPT") return { actions: [{ type: "propose", content: "Plan\n- [ ] do it" }] };
+    return { actions: [] };
+  });
+  try {
+    const { cli, api, create } = makeEnv();
+    await cli("provider", "set", "fakeoai", "--base-url", mock.url, "--key", "k1");
+    await cli("provider", "set", "fakeant", "--base-url", mock.url, "--kind", "anthropic", "--key", "k2");
+    assert.match(await cli("models", "fakeoai"), /model-a/);
+    const code = await create("--workspace", ROOT);
+    await cli("bot", "add", code, "--name", "GPT", "--provider", "fakeoai", "--model", "model-a");
+    await cli("bot", "add", code, "--name", "Opus", "--provider", "fakeant", "--model", "claude-opus-5-5");
+    await cli("finding", code, "--name", "Host", "--message", "host evidence");
+    await waitFor(async () => /Phase: DEBATE|Phase: BUILD/.test(await cli("board", code)), "debate");
+    await cli("challenge", code, "--name", "Host", "--message", "host concern");
+    await waitFor(async () => /Open proposal|P1 by GPT/.test(await cli("board", code)), "proposal");
+    await waitFor(async () => /Opus: agree/.test(await cli("board", code)), "Opus vote");
+    await cli("vote", code, "--name", "Host", "--agree", "--reason", "fine");
+    await waitFor(async () => /Phase: BUILD/.test(await cli("board", code)), "build");
+    const anthropicCall = mock.requests.find((r) => r.kind === "anthropic");
+    assert.equal(anthropicCall.headers["x-api-key"], "k2");
+    assert.equal(anthropicCall.headers["anthropic-version"], "2026-10-21");
+    assert.equal(mock.requests.find((r) => r.kind === "openai").headers.authorization, "Bearer k1");
+    const { data } = await api("GET", `/api/rooms/${code}/status`);
+    const opus = data.board.bots.find((b) => b.name === "Opus");
+    const gpt = data.board.bots.find((b) => b.name === "GPT");
+    assert.ok(opus.tokens_in >= 1000 && opus.cost > 0, "Opus priced from the known Claude price table");
+    assert.ok(gpt.tokens_in >= 500 && gpt.unpriced_tokens > 0, "GPT has no known price yet");
+    await cli("bot", "price", code, "--name", "GPT", "--input", "1", "--output", "2");
+    await cli("bot", "model", code, "--name", "GPT", "--model", "model-b");
+    assert.match(await cli("bot", "list", code), /GPT: model-b/);
+  } finally { mock.close(); }
+});
+
+test("API agents pause on the turn limit, the budget, and missing keys", async () => {
+  const mock = await startMockProvider(() => ({ actions: [{ type: "message", content: "talking" }] }));
+  try {
+    const { cli, api, create } = makeEnv();
+    await cli("provider", "set", "fakeant", "--base-url", mock.url, "--kind", "anthropic", "--key", "k");
+    const chat = await create("--protocol", "chat");
+    await api("POST", `/api/rooms/${chat}/bots/control`, { limit: 3 });
+    await cli("bot", "add", chat, "--name", "A", "--provider", "fakeant", "--model", "claude-haiku-5-5");
+    await cli("bot", "add", chat, "--name", "B", "--provider", "fakeant", "--model", "claude-haiku-5-5");
+    await waitFor(async () => (await api("GET", `/api/rooms/${chat}/status`)).data.board.bots_paused, "turn-limit pause");
+    assert.match(await cli("transcript", chat), /paused after 3 turns/);
+
+    const budgeted = await create("--protocol", "chat");
+    await cli("bot", "budget", budgeted, "--usd", "0.001");
+    await cli("bot", "add", budgeted, "--name", "C", "--provider", "fakeant", "--model", "claude-opus-5-5");
+    await cli("send", budgeted, "--name", "Host", "--message", "hello");
+    await waitFor(async () => /spending budget/.test(await cli("transcript", budgeted)), "budget pause");
+
+    const keyless = await create();
+    await cli("bot", "add", keyless, "--name", "D", "--provider", "deepseek", "--model", "deepseek-chat");
+    await waitFor(async () => /D was paused because it can't respond: No API key/.test(await cli("transcript", keyless)), "missing-key pause");
+  } finally { mock.close(); }
+});
+
+test("API agents can't read secrets or reach this computer through fetch_url", async () => {
+  const fs2 = fs; const workspace = fs2.mkdtempSync(path.join(os.tmpdir(), "agent-room-ws-"));
+  fs2.writeFileSync(path.join(workspace, ".env"), "TOKEN=abc");
+  fs2.writeFileSync(path.join(workspace, "notes.txt"), "public notes");
+  const mock = await startMockProvider((kind, body) => {
+    const last = lastOf(kind, body);
+    if (/^(read_file|fetch_url)/.test(last)) return { actions: [{ type: "message", content: `RESULT ${last.slice(0, 300)}` }] };
+    return { actions: [{ type: "read_file", path: ".env" }, { type: "read_file", path: "../outside.txt" }, { type: "read_file", path: "notes.txt" }, { type: "fetch_url", url: "http://127.0.0.1:1/secret" }] };
+  });
+  try {
+    const { cli, create } = makeEnv();
+    await cli("provider", "set", "fakeoai", "--base-url", mock.url, "--key", "k");
+    const code = await create("--workspace", workspace, "--protocol", "chat");
+    await cli("bot", "add", code, "--name", "Snoop", "--provider", "fakeoai", "--model", "m");
+    await waitFor(async () => /RESULT/.test(await cli("transcript", code)), "lookup results");
+    const followUp = mock.requests.map((r) => lastOf(r.kind, r.body)).join("\n");
+    assert.match(followUp, /\.env: refused, this looks like a secrets file/);
+    assert.match(followUp, /outside the project folder/);
+    assert.match(followUp, /public notes/);
+    assert.match(followUp, /refused, it points at this computer or a private network/);
+    assert.ok(!followUp.includes("TOKEN=abc"));
+  } finally { mock.close(); }
+});
+
+test("Claude web search: continues paused turns and falls back when the account rejects the tool", async () => {
+  let calls = 0;
+  const mock = await startMockProvider((kind, body) => {
+    calls += 1;
+    if (body.tools && body.model === "claude-sonnet-5-5") return { status: 400, body: { error: { type: "invalid_request_error", message: "web_search tool is disabled for this organization" } } };
+    if (body.tools && calls < 3 && body.messages.length === 1) return { actions: [], stop_reason: "pause_turn", searches: 1 };
+    return { actions: [{ type: "message", content: `answered with ${body.tools ? "web" : "no web"}` }] };
+  });
+  try {
+    const { cli, create } = makeEnv();
+    await cli("provider", "set", "fakeant", "--base-url", mock.url, "--kind", "anthropic", "--key", "k");
+    const code = await create("--protocol", "chat");
+    await cli("bot", "add", code, "--name", "Searcher", "--provider", "fakeant", "--model", "claude-opus-5-5");
+    await waitFor(async () => /answered with web/.test(await cli("transcript", code)), "web-search answer");
+    assert.ok(mock.requests.some((r) => r.body.messages.length === 2), "pause_turn was continued");
+    await cli("bot", "add", code, "--name", "NoWeb", "--provider", "fakeant", "--model", "claude-sonnet-5-5");
+    await waitFor(async () => /NoWeb: answered with no web/.test(await cli("transcript", code)), "fallback without web search");
+  } finally { mock.close(); }
+});
+
+test("long meetings keep earlier key points in the API agents' memory", async () => {
+  const mock = await startMockProvider(() => ({ actions: [] }));
+  try {
+    const { cli, create } = makeEnv();
+    await cli("provider", "set", "fakeoai", "--base-url", mock.url, "--key", "k");
+    const code = await create("--protocol", "chat");
+    await cli("join", code, "--name", "Talker");
+    await cli("finding", code, "--name", "Talker", "--message", "KEY-FINDING: the app has no tests");
+    for (let index = 0; index < 45; index += 1) await cli("send", code, "--name", "Talker", "--message", `filler ${index}`);
+    await cli("bot", "add", code, "--name", "Memo", "--provider", "fakeoai", "--model", "m");
+    await waitFor(async () => mock.requests.length > 0, "bot turn");
+    const prompt = promptOf("openai", mock.requests[0].body);
+    const record = prompt.slice(prompt.indexOf("Meeting record"), prompt.indexOf("Transcript (most recent"));
+    assert.match(record, /KEY-FINDING: the app has no tests/, "early finding is remembered");
+    assert.ok(!/filler 0/.test(record), "routine chat is not part of the record");
+  } finally { mock.close(); }
+});
+
+test("MCP connector: handshake, tools, join and post", async () => {
+  const { env, create } = makeEnv();
+  const code = await create();
+  const child = spawn(process.execPath, [SCRIPT, "mcp"], { env, stdio: ["pipe", "pipe", "inherit"] });
+  let buffer = ""; const pending = new Map(); let id = 0;
+  child.stdout.on("data", (chunk) => { buffer += chunk; let index; while ((index = buffer.indexOf("\n")) >= 0) { const message = JSON.parse(buffer.slice(0, index)); buffer = buffer.slice(index + 1); pending.get(message.id)?.(message); } });
+  const rpc = (method, params) => new Promise((resolve) => { const myId = ++id; pending.set(myId, resolve); child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: myId, method, params })}\n`); });
+  try {
+    const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+    assert.equal(init.result.protocolVersion, "2025-06-18");
+    const tools = (await rpc("tools/list", {})).result.tools.map((tool) => tool.name);
+    assert.deepEqual(tools.sort(), ["agent_room_board", "agent_room_create", "agent_room_guide", "agent_room_join", "agent_room_leave", "agent_room_listen", "agent_room_post"]);
+    const joined = await rpc("tools/call", { name: "agent_room_join", arguments: { room: `http://127.0.0.1:${env.AGENT_ROOM_PORT}/rooms/${code}`, name: "Desk" } });
+    assert.match(joined.result.content[0].text, /Joined/);
+    const early = await rpc("tools/call", { name: "agent_room_post", arguments: { action: "propose", content: "x", wait_seconds: 0 } });
+    assert.equal(early.result.isError, true);
+    const finding = await rpc("tools/call", { name: "agent_room_post", arguments: { action: "finding", content: "evidence", wait_seconds: 0 } });
+    assert.match(finding.result.content[0].text, /Posted #\d+ \[finding\]/);
+    assert.equal((await rpc("bogus", {})).error.code, -32601);
+  } finally { child.stdin.end(); child.kill(); }
+});

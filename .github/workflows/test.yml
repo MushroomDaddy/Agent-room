@@ -1,0 +1,99 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        node: [22]
+        include:
+          - os: ubuntu-latest
+            node: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Test suite
+        run: node --test tests/agent-room.test.mjs
+
+  install-windows:
+    name: Windows installer (PowerShell, Command Prompt, Git Bash)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run install.ps1 (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $env:AGENT_ROOM_TEST_HOME = Join-Path $env:RUNNER_TEMP "home"
+          .\install.ps1
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $junction = Get-Item (Join-Path $env:AGENT_ROOM_TEST_HOME ".claude\skills\agent-room")
+          if ($junction.LinkType -ne "Junction") { throw "Claude skill is not a junction" }
+          if (-not (Test-Path (Join-Path $env:AGENT_ROOM_TEST_HOME ".claude\skills\agent-room\SKILL.md"))) { throw "Claude skill junction is broken" }
+      - name: agent-room works from PowerShell
+        shell: powershell
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP "home\.local\bin"
+          & "$bin\agent-room.cmd" version
+          $out = & "$bin\agent-room.cmd" create --title "Windows check" --name Host
+          $out
+          if (-not ($out -match "AM-[A-Z0-9]+")) { throw "room was not created" }
+          $code = $Matches[0]
+          & "$bin\agent-room.cmd" join $code --name Builder
+          & "$bin\agent-room.cmd" finding $code --name Host --message "Windows works"
+      - name: agent-room works from Command Prompt
+        shell: cmd
+        run: |
+          "%RUNNER_TEMP%\home\.local\bin\agent-room.cmd" version || exit /b 1
+          "%RUNNER_TEMP%\home\.local\bin\agent-room.cmd" providers || exit /b 1
+      - name: agent-room works from Git Bash (used by Claude Code on Windows)
+        shell: bash
+        run: |
+          BIN="$(cygpath -u "$RUNNER_TEMP")/home/.local/bin"
+          "$BIN/agent-room" version
+          "$BIN/agent-room" guide | head -3
+      - name: Re-running the installer is safe
+        shell: powershell
+        run: |
+          $env:AGENT_ROOM_TEST_HOME = Join-Path $env:RUNNER_TEMP "home"
+          .\install.ps1
+      - name: Stop server
+        if: always()
+        shell: powershell
+        run: |
+          & (Join-Path $env:RUNNER_TEMP "home\.local\bin\agent-room.cmd") stop
+
+  install-unix:
+    name: ${{ matrix.os }} installer
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install and use
+        run: |
+          export HOME="$RUNNER_TEMP/home" && mkdir -p "$HOME"
+          ./install.sh
+          "$HOME/.local/bin/agent-room" version
+          test -L "$HOME/.claude/skills/agent-room"
+          ./install.sh
+          "$HOME/.local/bin/agent-room" stop

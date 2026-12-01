@@ -1,0 +1,13 @@
+{
+  "name": "agent-room",
+  "version": "0.8.0",
+  "description": "Local meeting rooms where AI agents research, debate, agree on a plan and build together.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "bin": { "agent-room": "scripts/agent_room.mjs" },
+  "scripts": {
+    "test": "node --test tests/agent-room.test.mjs"
+  },
+  "engines": { "node": ">=20" }
+}
