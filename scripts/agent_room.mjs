@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.9.0";
+const VERSION = "0.9.1";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -1178,7 +1178,7 @@ function cachedScores(providerId) {
   const fresh = {};
   for (const [model, result] of Object.entries(all)) {
     // Busy/unreachable results expire after an hour; real scores last a day.
-    const ttl = result.unavailable ? 60 * 60 * 1000 : AUDITION_TTL_MS;
+    const ttl = result.unavailable || result.incomplete ? 60 * 60 * 1000 : AUDITION_TTL_MS;
     if (result.version === AUDITION_VERSION && Date.now() - Date.parse(result.at) < ttl) fresh[model] = result;
   }
   return fresh;
@@ -1219,8 +1219,11 @@ async function auditionModel(provider, model) {
     + Math.round(10 * formatted / AUDITION_TESTS.length)
     + (avgMs !== null && avgMs < 10000 ? 6 : avgMs !== null && avgMs < 25000 ? 4 : avgMs !== null && avgMs < 60000 ? 2 : 0);
   const code = Object.fromEntries(results.filter((result) => result.tests).map((result) => [result.test, result.tests]));
+  const errors = Object.fromEntries(results.filter((result) => result.error).map((result) => [result.test, result.error]));
   return {
-    score, version: AUDITION_VERSION, at: new Date().toISOString(), avg_ms: avgMs, code,
+    score, version: AUDITION_VERSION, at: new Date().toISOString(), avg_ms: avgMs, code, errors,
+    // A required coding task got no answer (busy or timed out): not a verdict on the model, so retest soon.
+    incomplete: answered.length > 0 && AUDITION_REQUIRED.some((test) => errors[test]),
     passed: results.filter((result) => result.passed).map((result) => result.test),
     failed: results.filter((result) => !result.passed).map((result) => result.test),
     unavailable: !answered.length, error: answered.length ? undefined : results[0]?.error,
@@ -1250,8 +1253,10 @@ function auditionSummary(model, result) {
   if (!result) return `${model}: not tested`;
   if (result.unavailable) return `${model}: unavailable (${result.error || "no answer"})`;
   const code = result.code ? Object.entries(result.code).map(([test, tally]) => `${test} ${tally}`).join(", ") : "";
-  const missedCode = AUDITION_REQUIRED.some((test) => result.failed.includes(test)) && result.score >= AUDITION_PASS ? "; not allowed: the coding tasks are required" : "";
-  return `${model}: ${result.score}/100 (passed ${result.passed.join(", ") || "nothing"}${result.failed.length ? `; failed ${result.failed.join(", ")}` : ""}${code ? `; hidden tests ${code}` : ""}${result.avg_ms ? `; ~${Math.round(result.avg_ms / 1000)}s per answer` : ""}${missedCode})`;
+  const missedCode = result.incomplete ? "; not allowed yet: a coding task got no answer, retesting within the hour"
+    : AUDITION_REQUIRED.some((test) => result.failed.includes(test)) && result.score >= AUDITION_PASS ? "; not allowed: the coding tasks are required" : "";
+  const failed = result.failed.map((test) => result.errors?.[test] ? `${test} (no answer: ${/abort|timed? ?out/i.test(result.errors[test]) ? "timed out" : result.errors[test].slice(0, 60)})` : test);
+  return `${model}: ${result.score}/100 (passed ${result.passed.join(", ") || "nothing"}${failed.length ? `; failed ${failed.join(", ")}` : ""}${code ? `; hidden tests ${code}` : ""}${result.avg_ms ? `; ~${Math.round(result.avg_ms / 1000)}s per answer` : ""}${missedCode})`;
 }
 
 // Free models must earn their seat: only ones that pass the audition may join a room or be switched to.
@@ -1271,7 +1276,7 @@ function assertFreeAllowed(provider, model, result) {
 // Audition one free model on demand (cached for a day; a cached "busy" result is retried).
 async function auditionOne(providerId, model) {
   const cached = cachedScores(providerId)[model];
-  if (cached && !cached.unavailable) return cached;
+  if (cached && !cached.unavailable && !cached.incomplete) return cached;
   return (await auditionModels(providerId, [model], { refresh: true }))[model];
 }
 
