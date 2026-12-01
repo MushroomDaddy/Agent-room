@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.9.1";
+const VERSION = "0.9.2";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -971,7 +971,7 @@ async function providerFetch(provider, endpoint, options = {}, timeout = 240000)
   for (let attempt = 0; ; attempt += 1) {
     try { return await providerFetchOnce(provider, endpoint, options, timeout); }
     catch (error) {
-      if (!RETRYABLE_STATUS.has(error.status) || attempt >= RETRY_DELAYS_MS.length) throw error;
+      if (!RETRYABLE_STATUS.has(error.status) || error.daily || attempt >= RETRY_DELAYS_MS.length) throw error;
       const hinted = Number(error.retryAfter) * 1000;
       const delay = Math.min(60000, Number.isFinite(hinted) && hinted > 0 ? hinted : RETRY_DELAYS_MS[attempt]);
       await new Promise((resolve) => setTimeout(resolve, delay));
@@ -994,8 +994,14 @@ async function providerFetchOnce(provider, endpoint, options = {}, timeout = 240
     try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text.slice(0, 300) }; }
     if (!response.ok) {
       const detail = data.error?.message || data.error?.type || data.message || data.raw || response.statusText;
-      const error = new Error(`${provider.label || provider.id} returned ${response.status}: ${String(detail).slice(0, 300)}`);
-      error.status = response.status; error.body = data; error.retryAfter = response.headers.get("retry-after");
+      // Free tiers often cap requests per day (Gemini: 20/day on its newest models). Retrying won't help until it resets.
+      const daily = response.status === 429 && /per[ -]?day|daily|PerDay|\bRPD\b|\bTPD\b/i.test(String(detail));
+      const parts = String(detail).match(/(?:retry|try again) in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/i);
+      const wait = parts && (parts[1] ? `${parts[1]}h${parts[2] || 0}m` : parts[2] ? `${parts[2]}m` : parts[3] ? `${Math.ceil(Number(parts[3]))}s` : "");
+      const error = new Error(daily
+        ? `${provider.label || provider.id} says this model's free daily limit is used up${wait ? ` (resets in about ${wait})` : ""}: ${String(detail).slice(0, 160)}`
+        : `${provider.label || provider.id} returned ${response.status}: ${String(detail).slice(0, 300)}`);
+      error.status = response.status; error.body = data; error.retryAfter = response.headers.get("retry-after"); error.daily = daily;
       throw error;
     }
     return data;
@@ -1195,7 +1201,7 @@ async function auditionModel(provider, model) {
       const ask = () => callModel(provider, model, test.code ? AUDITION_CODE_SYSTEM : AUDITION_SYSTEM, [{ role: "user", content: test.prompt }], { audition: true, timeout: test.code ? 240000 : 90000 });
       // One retry for a momentarily busy model, so a traffic spike isn't scored as failure.
       const { text } = await ask().catch(async (error) => {
-        if (!RETRYABLE_STATUS.has(error.status)) throw error;
+        if (!RETRYABLE_STATUS.has(error.status) || error.daily) throw error;
         await new Promise((resolve) => setTimeout(resolve, AUDITION_RETRY_MS));
         return ask();
       });
@@ -1857,11 +1863,14 @@ async function botTurn(code, botId) {
       live.error_count = (live.error_count || 0) + 1;
       live.last_error = errorMessage;
       // An agent that can't answer would block every vote, so take it out of the count until it's fixed.
-      if (/No API key|returned 40[13]|returned 404/.test(errorMessage) || live.error_count >= 3) {
+      const dailyLimit = /free daily limit is used up/.test(errorMessage);
+      if (dailyLimit || /No API key|returned 40[13]|returned 404/.test(errorMessage) || live.error_count >= 3) {
         live.enabled = false;
         const participant = findParticipant(room, live.name);
         if (participant) participant.paused = true;
-        addMessage(room, "Room", `${live.name} was paused because it can't respond: ${errorMessage} Fix it, then press Resume next to ${live.name}.`, "system");
+        addMessage(room, "Room", dailyLimit
+          ? `${live.name} was paused: ${errorMessage.split(":")[0]}. Switch ${live.name} to another model, or press Resume after the limit resets.`
+          : `${live.name} was paused because it can't respond: ${errorMessage} Fix it, then press Resume next to ${live.name}.`, "system");
         checkResearchGate(room);
         const open = room.proposals.findLast((proposal) => proposal.status === "open");
         if (open && room.phase === "debate") evaluateProposal(room, open);

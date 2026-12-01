@@ -408,3 +408,19 @@ test("MCP connector: handshake, tools, join and post", async () => {
     assert.equal((await rpc("bogus", {})).error.code, -32601);
   } finally { child.stdin.end(); child.kill(); }
 });
+
+test("a free model that hits its daily limit is paused at once with a clear message, not retried", async () => {
+  const mock = await startMockProvider(() => ({ status: 429, body: { error: { message: "You exceeded your current quota. Quota exceeded for metric: generate_content_free_tier_requests, limit: 20, description: Generate content requests per day limit exceeded on Free Tier. Please retry in 8h49m17.4352123s." } } }));
+  try {
+    const { cli, api, create } = makeEnv();
+    await cli("provider", "set", "fakeoai", "--base-url", mock.url, "--key", "k");
+    const code = await create("--protocol", "chat");
+    await cli("bot", "add", code, "--name", "Capped", "--provider", "fakeoai", "--model", "model-a");
+    await waitFor(async () => /Capped was paused/.test(await cli("transcript", code)), "daily-limit pause");
+    const transcript = await cli("transcript", code);
+    assert.match(transcript, /Capped was paused: fakeoai says this model's free daily limit is used up \(resets in about 8h49m\)\. Switch Capped to another model/);
+    assert.equal(mock.requests.length, 1, "no pointless retries against a daily limit");
+    const { board } = (await api("GET", `/api/rooms/${code}/status`)).data;
+    assert.equal(board.bots.find((bot) => bot.name === "Capped").enabled, false);
+  } finally { mock.close(); }
+});
