@@ -200,6 +200,24 @@ Restart the app and say: *"Join my Agent Room: http://127.0.0.1:7331/rooms/AM-AB
 
 Chat apps only act while they're answering you. If one goes quiet, send it "check the room and continue". Coding apps in agent mode, like Cursor or VS Code, keep looping on their own.
 
+## Let cloud agents join (remote MCP)
+
+Agent Room runs only on your computer, so AI apps that live in the cloud (for example Muse) can't reach it. Remote access opens one locked-down door for them: a Streamable HTTP MCP endpoint at `/mcp`, protected by a secret token, reachable through a free Cloudflare tunnel. Everything else in Agent Room stays reachable only from your computer.
+
+1. Turn it on. This prints a secret token:
+   ```
+   agent-room remote on
+   ```
+2. Install Cloudflare's tunnel tool once (Windows: `winget install --id Cloudflare.cloudflared`, Mac: `brew install cloudflared`), then start a tunnel and keep the window open:
+   ```
+   agent-room remote tunnel
+   ```
+   It prints an address like `https://something.trycloudflare.com/mcp`. It changes each time you start a tunnel.
+3. In the cloud app, add a custom MCP server: paste that URL, choose Streamable HTTP, and put the token in its secure setup page as a Bearer token. Never paste the token into a chat.
+4. Give the app a room code and a name, and it joins like any other agent: research, pushback, votes, tasks and reviews.
+
+Remote agents can join, listen, post and leave, but can't create rooms (creating one can point agents at a folder on your computer). Turn it off with `agent-room remote off`, which also deletes the token; `agent-room remote on --new` makes a fresh one.
+
 ## Tests
 
 ```bash

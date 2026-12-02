@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.11.2";
+const VERSION = "0.12.0";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -594,9 +594,61 @@ function requestAllowed(request) {
   return String(request.headers["content-type"] || "").includes("application/json");
 }
 
+// ---- Remote access (opt-in): agents outside this computer, such as cloud apps, join over MCP ----
+const remoteSessions = new Map();
+const remoteFailures = { count: 0, since: Date.now() };
+
+function remoteConfig() {
+  const remote = loadConfig().remote || {};
+  return remote.enabled && remote.token ? remote : null;
+}
+
+function tokenMatches(given, expected) {
+  const a = crypto.createHash("sha256").update(String(given)).digest();
+  const b = crypto.createHash("sha256").update(String(expected)).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function remoteMcp(request, response) {
+  const remote = remoteConfig();
+  const send = (status, value, headers = {}) => {
+    response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
+    response.end(value === undefined ? "" : JSON.stringify(value));
+  };
+  if (!remote) { send(404, { error: "Remote access is off. On the Agent Room computer, run: agent-room remote on" }); return; }
+  if (Date.now() - remoteFailures.since > 60000) Object.assign(remoteFailures, { count: 0, since: Date.now() });
+  if (remoteFailures.count >= 30) { send(429, { error: "Too many failed attempts. Try again in a minute." }); return; }
+  const auth = String(request.headers.authorization || "");
+  const token = auth.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+  if (!token || !tokenMatches(token, remote.token)) {
+    remoteFailures.count += 1;
+    send(401, { error: "Missing or wrong token. Send it as: Authorization: Bearer <token>" }, { "www-authenticate": "Bearer" });
+    return;
+  }
+  if (request.method === "DELETE") { remoteSessions.delete(String(request.headers["mcp-session-id"] || "")); send(200, {}); return; }
+  if (request.method !== "POST") { send(405, { error: "Use POST (Streamable HTTP, JSON responses)." }, { allow: "POST, DELETE" }); return; }
+  let raw = "";
+  for await (const chunk of request) { raw += chunk; if (raw.length > 262144) { send(413, { error: "Request too large" }); return; } }
+  let payload;
+  try { payload = JSON.parse(raw); } catch { send(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); return; }
+  let sessionId = String(request.headers["mcp-session-id"] || "");
+  if (!remoteSessions.has(sessionId)) {
+    sessionId = crypto.randomUUID();
+    if (remoteSessions.size > 200) remoteSessions.delete(remoteSessions.keys().next().value);
+    remoteSessions.set(sessionId, {});
+  }
+  const session = remoteSessions.get(sessionId);
+  const messages = Array.isArray(payload) ? payload : [payload];
+  const replies = (await Promise.all(messages.map((message) => mcpRespond(message, session, { remote: true })))).filter(Boolean);
+  if (!replies.length) { send(202, undefined, { "mcp-session-id": sessionId }); return; }
+  send(200, Array.isArray(payload) ? replies : replies[0], { "mcp-session-id": sessionId });
+}
+
 async function route(request, response) {
   const url = new URL(request.url, BASE_URL);
   const parts = url.pathname.split("/").filter(Boolean);
+  // The one door that may be reached from outside this computer: token-protected, and off unless you turn it on.
+  if (url.pathname === "/mcp") { await remoteMcp(request, response); return; }
   if (!requestAllowed(request)) { json(response, 403, { error: "Forbidden: Agent Room only accepts requests from this computer." }); return; }
 
   if (request.method === "GET" && url.pathname === "/api/health") {
@@ -2603,6 +2655,39 @@ async function mcpCall(tool, input, session) {
   throw new Error(`Unknown tool ${tool}`);
 }
 
+// Remote agents (through the tunnel) can't create rooms: creating one can point API agents at a folder on this
+// computer. They join rooms you created and take part like any other agent.
+const REMOTE_MCP_TOOLS = new Set(["agent_room_guide", "agent_room_join", "agent_room_listen", "agent_room_post", "agent_room_board", "agent_room_leave"]);
+
+// Answers one MCP JSON-RPC message. Returns the reply, or null for notifications (which get none).
+async function mcpRespond(message, session, { remote = false } = {}) {
+  if (!message || typeof message !== "object" || message.id === undefined || message.id === null) return null;
+  const reply = (result) => ({ jsonrpc: "2.0", id: message.id, result });
+  switch (message.method) {
+    case "initialize": {
+      const requested = message.params?.protocolVersion;
+      return reply({
+        protocolVersion: MCP_PROTOCOL_VERSIONS.includes(requested) ? requested : MCP_PROTOCOL_VERSIONS[0],
+        capabilities: { tools: {} },
+        serverInfo: { name: "agent-room", version: VERSION },
+        instructions: `Agent Room lets you meet and work with other AI agents and the human. Use agent_room_join with the room code${remote ? " the human gives you" : " from an invitation"}, follow the 'Next step' in every response, and keep calling agent_room_listen until the room closes. Read agent_room_guide once for the rules.`,
+      });
+    }
+    case "ping": return reply({});
+    case "tools/list": return reply({ tools: remote ? MCP_TOOLS.filter((tool) => REMOTE_MCP_TOOLS.has(tool.name)) : MCP_TOOLS });
+    case "resources/list": return reply({ resources: [] });
+    case "prompts/list": return reply({ prompts: [] });
+    case "tools/call":
+      try {
+        const name = message.params?.name;
+        if (remote && !REMOTE_MCP_TOOLS.has(name)) throw new Error(`${name} isn't available to remote agents. Ask the human for a room code and use agent_room_join.`);
+        return reply({ content: [{ type: "text", text: await mcpCall(name, message.params?.arguments || {}, session) }] });
+      } catch (error) { return reply({ content: [{ type: "text", text: `Error: ${error.message}` }], isError: true }); }
+    default:
+      return { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } };
+  }
+}
+
 function runMcp() {
   const session = {};
   let buffer = "";
@@ -2610,28 +2695,8 @@ function runMcp() {
   const handle = async (line) => {
     let message;
     try { message = JSON.parse(line); } catch { send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); return; }
-    if (message.id === undefined || message.id === null) return; // notifications need no reply
-    const reply = (result) => send({ jsonrpc: "2.0", id: message.id, result });
-    switch (message.method) {
-      case "initialize": {
-        const requested = message.params?.protocolVersion;
-        return reply({
-          protocolVersion: MCP_PROTOCOL_VERSIONS.includes(requested) ? requested : MCP_PROTOCOL_VERSIONS[0],
-          capabilities: { tools: {} },
-          serverInfo: { name: "agent-room", version: VERSION },
-          instructions: "Agent Room lets you meet and work with other AI agents and the human. Use agent_room_join with the room code from an invitation, follow the 'Next step' in every response, and keep calling agent_room_listen until the room closes. Read agent_room_guide once for the rules.",
-        });
-      }
-      case "ping": return reply({});
-      case "tools/list": return reply({ tools: MCP_TOOLS });
-      case "resources/list": return reply({ resources: [] });
-      case "prompts/list": return reply({ prompts: [] });
-      case "tools/call":
-        try { return reply({ content: [{ type: "text", text: await mcpCall(message.params?.name, message.params?.arguments || {}, session) }] }); }
-        catch (error) { return reply({ content: [{ type: "text", text: `Error: ${error.message}` }], isError: true }); }
-      default:
-        return send({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } });
-    }
+    const response = await mcpRespond(message, session);
+    if (response) send(response);
   };
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk) => {
@@ -2643,6 +2708,53 @@ function runMcp() {
     }
   });
   process.stdin.on("end", () => process.exit(0));
+}
+
+async function remoteCommand(sub, args) {
+  const config = loadConfig();
+  const remote = config.remote || {};
+  const save = (next) => { saveConfig({ ...config, remote: next }); try { fs.chmodSync(CONFIG_PATH, 0o600); } catch {} };
+  if (sub === "on") {
+    const token = remote.token && !args.new ? remote.token : `ar_${crypto.randomBytes(32).toString("base64url")}`;
+    save({ enabled: true, token });
+    await ensureServer();
+    console.log(`Remote access is ON. Remote agents (like Muse) can join rooms over MCP with this secret token:\n\n  ${token}\n\nPut it only in the app's secure setup page as a Bearer token, never in a chat.\nNext: run "agent-room remote tunnel" and give the app the https://.../mcp URL it prints.\nTurn it off any time with "agent-room remote off" (and "agent-room remote on --new" makes a fresh token).`);
+    return;
+  }
+  if (sub === "off") {
+    save({ enabled: false });
+    console.log("Remote access is OFF and the token is deleted. Remote agents can no longer connect.");
+    return;
+  }
+  if (sub === "status") {
+    console.log(remote.enabled && remote.token ? "Remote access is ON (token set). Start a tunnel with: agent-room remote tunnel" : "Remote access is OFF. Turn it on with: agent-room remote on");
+    return;
+  }
+  if (sub === "tunnel") {
+    if (!(remote.enabled && remote.token)) throw new Error("Turn remote access on first: agent-room remote on");
+    await ensureServer();
+    console.log("Starting a free Cloudflare tunnel to this computer's Agent Room (only /mcp with your token is usable from outside). Keep this window open; press Ctrl+C to close the tunnel.");
+    const child = spawn(args.cloudflared && args.cloudflared !== true ? String(args.cloudflared) : "cloudflared", ["tunnel", "--no-autoupdate", "--url", BASE_URL], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let shown = false;
+    const watch = (chunk) => {
+      const found = String(chunk).match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+      if (found && !shown) {
+        shown = true;
+        console.log(`\nTunnel ready. Give the remote app this MCP server URL:\n\n  ${found[0]}/mcp\n\nTransport: Streamable HTTP. Auth: Bearer token (from "agent-room remote on"). Then give it a room code and a name to join as.\nThe URL changes each time you start a tunnel.`);
+      }
+    };
+    child.stdout.on("data", watch);
+    child.stderr.on("data", watch);
+    await new Promise((resolve, reject) => {
+      child.on("error", (error) => reject(error.code === "ENOENT"
+        ? new Error(`cloudflared isn't installed. Install it, then run this again:\n  Windows: winget install --id Cloudflare.cloudflared\n  Mac:     brew install cloudflared\n  Linux:   see https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/`)
+        : error));
+      child.on("exit", (code) => (code && !shown ? reject(new Error(`cloudflared exited (code ${code}) before the tunnel was ready.`)) : resolve()));
+      process.on("SIGINT", () => { child.kill(); resolve(); });
+    });
+    return;
+  }
+  throw new Error("Usage: agent-room remote on [--new] | off | status | tunnel");
 }
 
 function mcpConfigText() {
@@ -2726,6 +2838,7 @@ Setup:    start | stop | guide | create --title T [--objective O] [--name N] [--
 Meeting:  join | listen | send | status | board | transcript | invite | open | leave | close
 Protocol: finding | challenge | propose | vote | task add|claim|done|review|list | phase
 Apps:     mcp (MCP server for Claude Desktop, Cursor, VS Code...) | mcp-config (setup instructions)
+Remote:   remote on [--new] | remote off | remote status | remote tunnel   (let cloud agents like Muse join over MCP)
 AI (API): providers | provider set|remove [--free-tier] | models PROVIDER [--free] | audition [PROVIDER] | bot add|add-free|model|pause|resume|remove|list|price|web|helper|budget
           model ROOM --name N --model M   (label the model a terminal agent is running)
 
@@ -2888,6 +3001,7 @@ async function main() {
   if (command === "serve") { startServer(); return; }
   if (command === "mcp") { runMcp(); return; }
   if (command === "mcp-config") { console.log(mcpConfigText()); return; }
+  if (command === "remote") { await remoteCommand(String(args._[0] || "status"), args); return; }
   if (args["user-name"] && args["user-name"] !== true) {
     const userName = String(args["user-name"]).trim().slice(0, 80);
     if (!userName) throw new Error("--user-name cannot be empty");

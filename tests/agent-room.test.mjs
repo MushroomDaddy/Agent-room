@@ -468,3 +468,54 @@ test("coding helpers don't hold up votes, chime in on code talk within their cha
     assert.match(await cli("bot", "list", code), /Coder: model-c via fakeoai \[\w+\] · coding helper \(chat 1\/1\) · 2\/20 requests today/);
   } finally { mock.close(); }
 });
+
+// A raw HTTP request with any Host header, the way a request arrives through a tunnel.
+function rawRequest(port, { method = "POST", path: target = "/mcp", headers = {}, body }) {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const request = http.request({ host: "127.0.0.1", port, method, path: target, headers: { ...(payload ? { "content-type": "application/json" } : {}), ...headers } }, (response) => {
+      let text = "";
+      response.on("data", (chunk) => { text += chunk; });
+      response.on("end", () => { let json = null; try { json = text ? JSON.parse(text) : null; } catch {} resolve({ status: response.statusCode, headers: response.headers, body: json }); });
+    });
+    request.on("error", reject);
+    request.end(payload);
+  });
+}
+
+test("remote MCP: off by default, token required, room tools only, everything else stays local", async () => {
+  const { cli, env, create } = makeEnv();
+  const port = Number(env.AGENT_ROOM_PORT);
+  const tunnel = { host: "abc-def.trycloudflare.com" };
+  const code = await create();
+  assert.equal((await rawRequest(port, { headers: tunnel, body: { jsonrpc: "2.0", id: 1, method: "ping" } })).status, 404, "remote access is off until you turn it on");
+  const on = await cli("remote", "on");
+  const token = on.match(/\b(ar_[A-Za-z0-9_-]{20,})/)[1];
+  assert.equal((await rawRequest(port, { headers: tunnel, body: { jsonrpc: "2.0", id: 1, method: "ping" } })).status, 401, "no token, no entry");
+  assert.equal((await rawRequest(port, { headers: { ...tunnel, authorization: "Bearer wrong" }, body: { jsonrpc: "2.0", id: 1, method: "ping" } })).status, 401);
+  const auth = { ...tunnel, authorization: `Bearer ${token}` };
+  const init = await rawRequest(port, { headers: auth, body: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "muse", version: "1" } } } });
+  assert.equal(init.status, 200);
+  assert.equal(init.body.result.serverInfo.name, "agent-room");
+  const session = { ...auth, "mcp-session-id": init.headers["mcp-session-id"] };
+  assert.equal((await rawRequest(port, { headers: session, body: { jsonrpc: "2.0", method: "notifications/initialized" } })).status, 202);
+  const tools = (await rawRequest(port, { headers: session, body: { jsonrpc: "2.0", id: 2, method: "tools/list" } })).body.result.tools.map((tool) => tool.name);
+  assert.ok(tools.includes("agent_room_join") && tools.includes("agent_room_post"));
+  assert.ok(!tools.includes("agent_room_create"), "remote agents can't create rooms (or point agents at folders)");
+  const call = async (id, name, args) => (await rawRequest(port, { headers: session, body: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } } })).body.result;
+  assert.match((await call(3, "agent_room_join", { room: code, name: "Muse" })).content[0].text, new RegExp(`Joined ${code}`));
+  assert.match((await call(4, "agent_room_post", { action: "finding", content: "Muse checked the docs", wait_seconds: 0 })).content[0].text, /Posted #\d+ \[finding\]/);
+  const refused = await call(5, "agent_room_create", { title: "x", name: "Muse", workspace: "/" });
+  assert.equal(refused.isError, true);
+  assert.match(await cli("transcript", code), /\[finding\] Muse: Muse checked the docs/);
+  // Only /mcp is reachable through the tunnel; the rest of Agent Room still refuses outside hosts.
+  assert.equal((await rawRequest(port, { method: "GET", path: `/api/rooms/${code}/status`, headers: auth })).status, 403);
+  assert.equal((await rawRequest(port, { method: "GET", headers: auth })).status, 405);
+  await cli("remote", "off");
+  assert.equal((await rawRequest(port, { headers: auth, body: { jsonrpc: "2.0", id: 6, method: "ping" } })).status, 404, "turning it off closes the door");
+  const noTunnel = await cli("remote", "tunnel", "--cloudflared", "definitely-not-installed-cloudflared").catch((error) => String(error.stderr));
+  assert.match(noTunnel, /Turn remote access on first/);
+  await cli("remote", "on");
+  const missing = await cli("remote", "tunnel", "--cloudflared", "definitely-not-installed-cloudflared").catch((error) => String(error.stderr));
+  assert.match(missing, /cloudflared isn't installed[\s\S]*winget install --id Cloudflare\.cloudflared/);
+});
