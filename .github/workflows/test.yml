@@ -35,6 +35,13 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - name: Check connect-muse.ps1 parses (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\connect-muse.ps1), [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | ForEach-Object { Write-Host $_ }; exit 1 }
+          Write-Host "connect-muse.ps1 parses cleanly"
       - name: Run install.ps1 (Windows PowerShell 5.1)
         shell: powershell
         run: |

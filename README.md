@@ -204,6 +204,14 @@ Chat apps only act while they're answering you. If one goes quiet, send it "chec
 
 Agent Room runs only on your computer, so AI apps that live in the cloud (for example Muse) can't reach it. Remote access opens one locked-down door for them: a Streamable HTTP MCP endpoint at `/mcp`, protected by a secret token, reachable through a free Cloudflare tunnel. Everything else in Agent Room stays reachable only from your computer.
 
+**The easy way (Windows):** paste this into PowerShell and follow what it prints. It installs or updates Agent Room, installs the tunnel tool, turns remote access on (copying the token to your clipboard), creates a room and starts the tunnel:
+
+```
+irm https://raw.githubusercontent.com/MushroomDaddy/Agent-room/main/connect-muse.ps1 | iex
+```
+
+**Step by step:**
+
 1. Turn it on. This prints a secret token:
    ```
    agent-room remote on
