@@ -422,5 +422,46 @@ test("a free model that hits its daily limit is paused at once with a clear mess
     assert.equal(mock.requests.length, 1, "no pointless retries against a daily limit");
     const { board } = (await api("GET", `/api/rooms/${code}/status`)).data;
     assert.equal(board.bots.find((bot) => bot.name === "Capped").enabled, false);
+    assert.equal(board.bots.find((bot) => bot.name === "Capped").daily_limit, 20, "the real allowance is learned from the provider's error");
+  } finally { mock.close(); }
+});
+
+test("code-only agents skip research and debate, don't hold up votes, and build in a single reply", async () => {
+  const calls = [];
+  const mock = await startMockProvider((kind, body) => {
+    const step = stepOf(promptOf(kind, body));
+    const me = body.messages[0].content.match(/You are (\w+),/)[1];
+    calls.push({ me, step });
+    if (me === "Coder") {
+      const task = step.match(/T(\d+) write the parser/);
+      if (/Claim an open task/.test(step) && task) return { actions: [{ type: "task_claim", id: Number(task[1]) }, { type: "task_done", id: Number(task[1]), result: "function parse() { /* full code */ }" }] };
+      return { actions: [] };
+    }
+    if (/RESEARCH/.test(step) && /investigate the objective yourself/.test(step)) return { actions: [{ type: "finding", content: `${me} found something` }] };
+    if (/DEBATE/.test(step) && /must post at least one `challenge`/.test(step)) return { actions: [{ type: "challenge", content: `${me} challenges` }] };
+    const proposal = step.match(/Open proposal P(\d+)/);
+    if (proposal && /You have not voted/.test(step)) return { actions: [{ type: "vote", proposal: Number(proposal[1]), stance: "agree", reason: "ok" }] };
+    if (/No plan is on the table/.test(step) && me === "Alpha") return { actions: [{ type: "propose", content: "Plan\n- [ ] write the parser" }] };
+    return { actions: [] };
+  });
+  try {
+    const { cli, api, create } = makeEnv();
+    await cli("provider", "set", "fakeoai", "--base-url", mock.url, "--key", "k");
+    const code = await create();
+    await cli("leave", code, "--name", "Host");
+    await cli("bot", "add", code, "--name", "Coder", "--provider", "fakeoai", "--model", "model-c", "--code-only", "--daily", "20");
+    await cli("bot", "add", code, "--name", "Alpha", "--provider", "fakeoai", "--model", "model-a");
+    await cli("bot", "add", code, "--name", "Beta", "--provider", "fakeoai", "--model", "model-b");
+    const done = async () => (await api("GET", `/api/rooms/${code}/status`)).data.board.tasks.find((task) => task.status === "done");
+    const task = await waitFor(done, "code-only agent finishes the task");
+    assert.equal(task.owner, "Coder");
+    const coderCalls = calls.filter((call) => call.me === "Coder");
+    assert.ok(coderCalls.every((call) => /BUILD/.test(call.step)), "the code-only agent spent no requests on research or debate");
+    assert.equal(coderCalls.length, 1, "it claimed and delivered in one request");
+    const { board } = (await api("GET", `/api/rooms/${code}/status`)).data;
+    const coder = board.bots.find((bot) => bot.name === "Coder");
+    assert.equal(coder.code_only, true);
+    assert.equal(coder.requests_today, 1);
+    assert.match(await cli("bot", "list", code), /Coder: model-c via fakeoai \[\w+\] · code-only · 1\/20 requests today/);
   } finally { mock.close(); }
 });

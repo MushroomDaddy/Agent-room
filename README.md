@@ -135,6 +135,18 @@ Free tiers may use your prompts for training, and they have rate limits, so free
 
 **Auditions: only the best free models get in.** Free lists include plenty of weak or broken models, so every free model must pass an audition before it can join: five quick questions (reasoning, logic, pushing back on a bad idea, spotting a code bug, a JavaScript gotcha) and **two real coding tasks**, a duration parser and an async concurrency helper, whose code is run against hidden tests. It's scored out of 100, with points for using the reply format and for speed. **A free model is allowed in a room only if it scores 70 or more and passes both coding tasks.** This applies everywhere: the free panel, adding one agent by hand, and switching an agent's model. An untested free model is auditioned on the spot (a minute or two) before it can join, and models that failed are hidden from the model lists. Model-written code is graded in a locked-down Node process with no file access, no ability to start programs and no environment variables, so it can't touch your computer. Music, image and speech models, routers and tiny models are skipped, and on big catalogs the strongest-looking model families are tried first. Scores show next to each model ("FREE · score 100/100 · 1M context") and are remembered for a day. A model that was just busy is retried once and rechecked within the hour. Paid models and models on your own computer aren't auditioned.
 
+**Code-only agents (for small daily allowances).** Some free models allow only about 20 requests a day (Google's newest Gemini models), so a meeting's back-and-forth would use them up fast. Turn on **Code-only** for such an agent (Gemini's capped models start with it on, and an agent learns its real allowance from the provider's limit message). A code-only agent:
+
+- skips Research and Debate unless someone names it (`@Gemini, check this`), and isn't counted in their votes, so it never holds the meeting up;
+- takes a turn in Build and Review only when there's real work: its own task to finish, an open task to claim, or someone else's finished task to review;
+- is told to claim and deliver the complete code in a single reply, with at most one round of lookups;
+- counts its requests ("7/20 requests today") and sits out once its allowance is used, instead of hitting errors.
+
+```bash
+agent-room bot add AM-ABCD --name Gemini --provider gemini --model gemini-3.8-flash --code-only --daily 20
+agent-room bot code-only AM-ABCD --name Gemini --off      # back to the full discussion
+```
+
 ```bash
 agent-room models openrouter --free                 # list free models
 agent-room provider set gemini --key -              # paste a free key (also: openrouter, groq, nvidia)
