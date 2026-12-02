@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.9.2";
+const VERSION = "0.9.3";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -889,6 +889,7 @@ const PROVIDER_PRESETS = {
   xai: { label: "xAI (Grok)", kind: "openai", base_url: "https://api.x.ai/v1", key_env: "XAI_API_KEY" },
   mistral: { label: "Mistral", kind: "openai", base_url: "https://api.mistral.ai/v1", key_env: "MISTRAL_API_KEY" },
   groq: { label: "Groq (free tier with a free key)", kind: "openai", base_url: "https://api.groq.com/openai/v1", key_env: "GROQ_API_KEY", free_tier: true },
+  cerebras: { label: "Cerebras (very fast, low cost)", kind: "openai", base_url: "https://api.cerebras.ai/v1", key_env: "CEREBRAS_API_KEY" },
   nvidia: { label: "NVIDIA (free models, build.nvidia.com)", kind: "openai", base_url: "https://integrate.api.nvidia.com/v1", key_env: "NVIDIA_API_KEY", free_tier: true },
   openrouter: { label: "OpenRouter (hundreds of models, one key)", kind: "openai", base_url: "https://openrouter.ai/api/v1", key_env: "OPENROUTER_API_KEY" },
   ollama: { label: "Ollama (free, runs on this computer)", kind: "openai", base_url: "http://127.0.0.1:11434/v1", needs_key: false },
@@ -1308,6 +1309,8 @@ const KNOWN_PRICES = {
   "claude-fable-5-2": [8, 40], "claude-mythos-5-2": [8, 40], "claude-fable-5-1": [10, 50], "claude-mythos-5-1": [10, 50], "claude-fable-5": [10, 50],
   "claude-opus-5-5": [4, 20], "claude-opus-5": [5, 25], "claude-opus-4-8": [5, 25], "claude-opus-4-7": [5, 25], "claude-opus-4-6": [5, 25],
   "claude-sonnet-5-5": [2, 10], "claude-sonnet-5": [2, 10], "claude-sonnet-4-6": [3, 15], "claude-haiku-5-5": [0.1, 0.5], "claude-haiku-4-5": [1, 5],
+  // Cerebras rate card (USD per 1M input / output tokens), checked December 2026.
+  "gpt-oss-120b": [0.35, 0.75], "qwen-3.8-27b": [0.99, 1.49],
 };
 const WEB_SEARCH_COST = 0.01; // Anthropic web search: $10 per 1,000 searches
 const NO_WEB = new Set();
