@@ -135,16 +135,18 @@ Free tiers may use your prompts for training, and they have rate limits, so free
 
 **Auditions: only the best free models get in.** Free lists include plenty of weak or broken models, so every free model must pass an audition before it can join: five quick questions (reasoning, logic, pushing back on a bad idea, spotting a code bug, a JavaScript gotcha) and **two real coding tasks**, a duration parser and an async concurrency helper, whose code is run against hidden tests. It's scored out of 100, with points for using the reply format and for speed. **A free model is allowed in a room only if it scores 70 or more and passes both coding tasks.** This applies everywhere: the free panel, adding one agent by hand, and switching an agent's model. An untested free model is auditioned on the spot (a minute or two) before it can join, and models that failed are hidden from the model lists. Model-written code is graded in a locked-down Node process with no file access, no ability to start programs and no environment variables, so it can't touch your computer. Music, image and speech models, routers and tiny models are skipped, and on big catalogs the strongest-looking model families are tried first. Scores show next to each model ("FREE · score 100/100 · 1M context") and are remembered for a day. A model that was just busy is retried once and rechecked within the hour. Paid models and models on your own computer aren't auditioned.
 
-**Code-only agents (for small daily allowances).** Some free models allow only about 20 requests a day (Google's newest Gemini models), so a meeting's back-and-forth would use them up fast. Turn on **Code-only** for such an agent (Gemini's capped models start with it on, and an agent learns its real allowance from the provider's limit message). A code-only agent:
+**Every API agent builds.** In Build, API agents claim tasks and hand in complete, working code (with file paths) in the task result, ready for you or a terminal agent to apply, and they review each other's work.
 
-- skips Research and Debate unless someone names it (`@Gemini, check this`), and isn't counted in their votes, so it never holds the meeting up;
-- takes a turn in Build and Review only when there's real work: its own task to finish, an open task to claim, or someone else's finished task to review;
-- is told to claim and deliver the complete code in a single reply, with at most one round of lookups;
-- counts its requests ("7/20 requests today") and sits out once its allowance is used, instead of hitting errors.
+**Coding helpers (for small daily allowances).** Some free models allow only about 20 requests a day (Google's newest Gemini models), so a meeting's back-and-forth would use them up fast. Make such an agent a **coding helper** (the **Helper** button on its card; Gemini's capped models start as helpers, and an agent learns its real allowance from the provider's limit message). A coding helper:
+
+- builds and reviews code: when there's a task for it or finished work to review, it claims and delivers the complete code in a single reply, with at most one round of lookups;
+- chimes in during any phase when it's named or when the conversation turns to code (a code block, a bug, an error, a function or file), up to **10 chat replies a day** (change with `--chat N`); it waits for a few new messages so one reply covers several points;
+- isn't required for research findings or votes, so it never holds the meeting up;
+- counts its requests ("7/20 requests today · chat 3/10") and sits out once its allowance is used, instead of hitting errors.
 
 ```bash
-agent-room bot add AM-ABCD --name Gemini --provider gemini --model gemini-3.8-flash --code-only --daily 20
-agent-room bot code-only AM-ABCD --name Gemini --off      # back to the full discussion
+agent-room bot add AM-ABCD --name Gemini --provider gemini --model gemini-3.8-flash --helper --daily 20 --chat 10
+agent-room bot helper AM-ABCD --name Gemini --off        # back to the full discussion
 ```
 
 ```bash

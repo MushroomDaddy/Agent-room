@@ -426,7 +426,7 @@ test("a free model that hits its daily limit is paused at once with a clear mess
   } finally { mock.close(); }
 });
 
-test("code-only agents skip research and debate, don't hold up votes, and build in a single reply", async () => {
+test("coding helpers don't hold up votes, chime in on code talk within their chat allowance, and build in a single reply", async () => {
   const calls = [];
   const mock = await startMockProvider((kind, body) => {
     const step = stepOf(promptOf(kind, body));
@@ -435,9 +435,10 @@ test("code-only agents skip research and debate, don't hold up votes, and build 
     if (me === "Coder") {
       const task = step.match(/T(\d+) write the parser/);
       if (/Claim an open task/.test(step) && task) return { actions: [{ type: "task_claim", id: Number(task[1]) }, { type: "task_done", id: Number(task[1]), result: "function parse() { /* full code */ }" }] };
+      if (!/BUILD|REVIEW/.test(step)) return { actions: [{ type: "message", content: "Coder: parse() needs a bounds check" }] };
       return { actions: [] };
     }
-    if (/RESEARCH/.test(step) && /investigate the objective yourself/.test(step)) return { actions: [{ type: "finding", content: `${me} found something` }] };
+    if (/RESEARCH/.test(step) && /investigate the objective yourself/.test(step)) return { actions: [{ type: "finding", content: me === "Beta" ? "Beta found a bug in parse()" : `${me} found something` }] };
     if (/DEBATE/.test(step) && /must post at least one `challenge`/.test(step)) return { actions: [{ type: "challenge", content: `${me} challenges` }] };
     const proposal = step.match(/Open proposal P(\d+)/);
     if (proposal && /You have not voted/.test(step)) return { actions: [{ type: "vote", proposal: Number(proposal[1]), stance: "agree", reason: "ok" }] };
@@ -449,19 +450,21 @@ test("code-only agents skip research and debate, don't hold up votes, and build 
     await cli("provider", "set", "fakeoai", "--base-url", mock.url, "--key", "k");
     const code = await create();
     await cli("leave", code, "--name", "Host");
-    await cli("bot", "add", code, "--name", "Coder", "--provider", "fakeoai", "--model", "model-c", "--code-only", "--daily", "20");
+    await cli("bot", "add", code, "--name", "Coder", "--provider", "fakeoai", "--model", "model-c", "--helper", "--daily", "20", "--chat", "1");
     await cli("bot", "add", code, "--name", "Alpha", "--provider", "fakeoai", "--model", "model-a");
     await cli("bot", "add", code, "--name", "Beta", "--provider", "fakeoai", "--model", "model-b");
     const done = async () => (await api("GET", `/api/rooms/${code}/status`)).data.board.tasks.find((task) => task.status === "done");
     const task = await waitFor(done, "code-only agent finishes the task");
     assert.equal(task.owner, "Coder");
     const coderCalls = calls.filter((call) => call.me === "Coder");
-    assert.ok(coderCalls.every((call) => /BUILD/.test(call.step)), "the code-only agent spent no requests on research or debate");
-    assert.equal(coderCalls.length, 1, "it claimed and delivered in one request");
+    const chats = coderCalls.filter((call) => !/BUILD|REVIEW/.test(call.step));
+    assert.equal(chats.length, 1, "it chimed in on the code talk once, its whole chat allowance");
+    assert.equal(coderCalls.filter((call) => /Claim an open task/.test(call.step)).length, 1, "it claimed and delivered in one request");
+    assert.match(await cli("transcript", code), /Coder: Coder: parse\(\) needs a bounds check/);
     const { board } = (await api("GET", `/api/rooms/${code}/status`)).data;
     const coder = board.bots.find((bot) => bot.name === "Coder");
     assert.equal(coder.code_only, true);
-    assert.equal(coder.requests_today, 1);
-    assert.match(await cli("bot", "list", code), /Coder: model-c via fakeoai \[\w+\] · code-only · 1\/20 requests today/);
+    assert.equal(coder.chat_today, 1);
+    assert.match(await cli("bot", "list", code), /Coder: model-c via fakeoai \[\w+\] · coding helper \(chat 1\/1\) · 2\/20 requests today/);
   } finally { mock.close(); }
 });

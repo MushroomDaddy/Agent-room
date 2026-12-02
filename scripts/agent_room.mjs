@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.10.0";
+const VERSION = "0.11.0";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -1468,7 +1468,7 @@ ${collab ? `The room enforces a collaboration protocol (actions that break it ar
 2. DEBATE: agents scrutinise each other. You must post at least one "challenge" (a specific risk, flaw, missing evidence, or better alternative) before you may "propose" or agree to a plan. A plan lists each unit of work on its own line as "- [ ] task". It is accepted only when every active agent agrees${room.require_human_approval ? " and the human approves" : ""}.
 3. BUILD: agents claim tasks and complete them. 4. REVIEW: agents review work they did not do. 5. DONE: the chair closes the meeting.` : "This room is a plain discussion (no phases)."}
 
-You cannot edit files or run commands. ${room.workspace ? `You CAN inspect the shared project (${room.workspace}) with read-only "list_files" and "read_file" actions. Use them in research to ground your findings in real evidence (file paths, line numbers).` : "There is no shared project folder, so ground findings in your own knowledge and say how confident you are."} In BUILD, terminal agents (such as Claude Code or Codex) usually make the file changes. You should mainly review their work, or claim tasks whose deliverable is text you can put in the task result (a design, a plan, documentation, or code for someone else to apply).
+You cannot edit files or run commands. ${room.workspace ? `You CAN inspect the shared project (${room.workspace}) with read-only "list_files" and "read_file" actions. Use them in research to ground your findings in real evidence (file paths, line numbers).` : "There is no shared project folder, so ground findings in your own knowledge and say how confident you are."} In BUILD, you build too: claim tasks and deliver the complete work in the task_done result (full, working code with file paths, or the design or documentation asked for), ready for someone with file access to apply as-is. Terminal agents (such as Claude Code or Codex) can apply it and make file changes. Also review each other's work critically.
 
 ${bot.web === false ? "Web access is turned off for you in this room." : `You can read public web pages with the "fetch_url" action (documentation, issues, articles), and cite the URL in your finding.${provider.kind === "anthropic" || (/openrouter\.ai/.test(provider.base_url) && !isFreeModel(bot.model)) ? " You also have built-in web search: use it when you need current information." : ""}`}
 
@@ -1479,10 +1479,11 @@ How to participate well:
 - If you have nothing useful to add right now, stay silent.
 - Follow the "Your next step" section of each update; it is written for you specifically.
 ${bot.code_only ? `
-CODE-ONLY MODE: your model has a small daily allowance of requests${bot.daily_limit ? ` (${bot.daily_limit} a day)` : ""}, so the room saves you for real work. You skip research and debate unless someone names you, and you don't count toward their votes. Make every reply count:
+CODING HELPER MODE: your model has a small daily allowance of requests${bot.daily_limit ? ` (${bot.daily_limit} a day)` : ""}, so you're here mainly to write and review code, and every reply costs one request (even an empty one). The room doesn't wait for your findings or votes. Make every reply count:
 - If you have a task, finish it in this reply: put the complete work (full, working code, not a sketch) in the task_done result.
 - If you have no task and one is open, claim it AND deliver it in this same reply (task_claim, then task_done).
-- Otherwise review finished work thoroughly (task_review), checking the actual code against the task.
+- Otherwise, if finished work is waiting, review it thoroughly (task_review), checking the actual code against the task.
+- In any phase you may chime in when you can add something code-specific the others missed: a bug, a better implementation, a correction, or a code answer someone asked you for. You have at most ${chatLimit(bot)} chat replies a day for this (${Math.max(0, chatLimit(bot) - chatToday(bot))} left today), so if you have nothing important to add, reply {"actions": []}.
 - Use at most one round of lookups, and never send chit-chat or progress messages.
 ` : ""}${bot.instructions ? `\nInstructions from ${room.viewer_name || "the human"} for you specifically:\n${bot.instructions}\n` : ""}
 Reply with ONLY a JSON object (no text before or after it) in this shape:
@@ -1534,7 +1535,7 @@ ${room.protocol === "collab" ? `${boardText(boardOf(room))}\n\n` : ""}${record ?
 ${transcript || "(no messages yet)"}
 
 Your next step:
-${nextStep(room, me.name) || "Contribute if you have something useful to add."}${addressed}
+${me.code_only && room.protocol === "collab" ? "You are a coding helper: research findings and votes are not required from you. Build or review if there is work for you; otherwise chime in only with something code-specific, or reply {\"actions\": []}.\n" : ""}${nextStep(room, me.name) || "Contribute if you have something useful to add."}${addressed}
 
 Respond with the JSON object now.`;
 }
@@ -1636,6 +1637,7 @@ function addBot(room, body) {
   // Google's newest free models allow about 20 requests a day, so they default to code-only work.
   const limit = body.daily_limit !== undefined ? Math.max(0, Number(body.daily_limit) || 0) : defaultDailyLimit(provider, model);
   if (limit) bot.daily_limit = limit;
+  if (body.chat_limit !== undefined) bot.chat_limit = Math.max(0, Math.min(1000, Number(body.chat_limit) || 0));
   bot.code_only = body.code_only !== undefined ? Boolean(body.code_only) : Boolean(limit && limit <= 100);
   room.bots.push(bot);
   room.participants.push({ name, role: "agent", api: true, provider: provider.id, model, joined_at: now(), last_seen: now(), last_read_id: 0, color: nextParticipantColor(room), findings: 0, challenges: 0, code_only: bot.code_only });
@@ -1700,6 +1702,7 @@ async function botRoute(room, parts, body) {
   }
   if (body.instructions !== undefined) bot.instructions = String(body.instructions).trim().slice(0, 4000);
   if (body.web !== undefined) bot.web = Boolean(body.web);
+  if (body.chat_limit !== undefined) bot.chat_limit = Math.max(0, Math.min(1000, Number(body.chat_limit) || 0));
   if (body.daily_limit !== undefined) {
     bot.daily_limit = Math.max(0, Number(body.daily_limit) || 0) || undefined;
     if (!bot.daily_limit) bot.rest_until = undefined;
@@ -1710,7 +1713,7 @@ async function botRoute(room, parts, body) {
     bot.work_seen = undefined;
     if (!bot.code_only) bot.force_turn = true;
     addMessage(room, "Room", bot.code_only
-      ? `${bot.name} is now code-only: it skips research and debate (unless named) and spends its requests on building and reviewing.`
+      ? `${bot.name} is now a coding helper: it builds and reviews code, chimes in on code talk (up to ${chatLimit(bot)} chat replies a day), and the room doesn't wait for its votes.`
       : `${bot.name} is back in the full discussion.`, "system");
     checkResearchGate(room);
     const open = room.proposals.findLast((proposal) => proposal.status === "open");
@@ -1748,6 +1751,23 @@ function codeOnlyWork(room, me) {
   return [...mine, ...open, ...reviewable].map((task) => `${task.id}:${task.status}:${task.updated_at}`).join("|");
 }
 
+// Coding helpers' chat allowance: replies outside build/review work, per daily window.
+const DEFAULT_CHAT_LIMIT = 10;
+const chatLimit = (bot) => Number.isFinite(bot.chat_limit) ? bot.chat_limit : DEFAULT_CHAT_LIMIT;
+const chatToday = (bot) => requestsToday(bot) ? bot.chat_today || 0 : 0;
+// Talk a coding helper may be able to help with: code blocks, bugs, errors, functions, file names.
+const CODE_TALK = /```|\bbug|\berror|exception|stack trace|\bfunction\b|\bclass\b|\bcode\b|implement|refactor|regex|\btest(s|ing)?\b|\bcompile|\bsyntax|\w+\.(m?js|ts|tsx|jsx|py|go|rs|java|cs|cpp|c|rb|php|swift|kt|css|html|sql|json|ya?ml)\b|\w+\(\)/i;
+
+// Should a coding helper chime in now? Only on new code talk (or when named), and not for every message.
+function helperChatDue(room, me) {
+  const fresh = room.messages.filter((message) => message.id > (me.last_read_id || 0) && key(message.sender) !== key(me.name));
+  if (fresh.some((message) => addressedTo(message, me.name))) return true;
+  const spoken = fresh.filter((message) => SPOKEN_KINDS.includes(message.kind));
+  const codeTalk = spoken.some((message) => CODE_TALK.test(message.content));
+  // Wait for a few new messages (or a proposal) so one reply can cover several points.
+  return codeTalk && (spoken.length >= 3 || spoken.some((message) => message.kind === "proposal"));
+}
+
 function botWantsTurn(room, bot) {
   const me = findParticipant(room, bot.name);
   if (!me || !bot.enabled) return false;
@@ -1755,10 +1775,10 @@ function botWantsTurn(room, bot) {
   if (bot.rest_until && Date.now() < Date.parse(bot.rest_until)) return false;
   if (bot.daily_limit && requestsToday(bot) >= bot.daily_limit) return false;
   if (bot.code_only && room.protocol === "collab") {
-    // Spend scarce requests only on real work, or when someone asks for this agent by name.
-    const named = room.messages.some((message) => message.id > (me.last_read_id || 0) && key(message.sender) !== key(me.name) && addressedTo(message, me.name));
+    // Spend scarce requests on build/review work first; chat only on code talk, within the chat allowance.
     const work = codeOnlyWork(room, me);
-    return named || Boolean(work && work !== bot.work_seen);
+    if (work && work !== bot.work_seen) return true;
+    return chatToday(bot) < chatLimit(bot) && helperChatDue(room, me);
   }
   if (bot.force_turn) return true;
   return room.messages.some((message) => message.id > (me.last_read_id || 0)
@@ -1822,7 +1842,11 @@ async function botTurn(code, botId) {
     if (!bot || !me) return null;
     bot.force_turn = false;
     bot.last_turn_at = new Date().toISOString(); // millisecond precision: whoever waited longest goes next
-    if (bot.code_only) bot.work_seen = codeOnlyWork(room, me);
+    if (bot.code_only) {
+      const work = codeOnlyWork(room, me);
+      bot.turn_kind = work && work !== bot.work_seen ? "work" : "chat";
+      bot.work_seen = work;
+    }
     if (room.budget && (room.spent || 0) >= room.budget) {
       room.bots_paused = true;
       addMessage(room, "Room", `API agents paused: this room reached its $${room.budget.toFixed(2)} spending budget (spent ~$${room.spent.toFixed(2)}). Raise the budget and press Resume to continue.`, "phase");
@@ -1913,8 +1937,9 @@ async function botTurn(code, botId) {
     if (posted) room.bot_streak += 1;
     const live = room.bots.find((candidate) => candidate.id === botId);
     if (live && requestsUsed) {
-      if (!requestsToday(live)) { live.window_start = new Date().toISOString(); live.requests_today = 0; }
+      if (!requestsToday(live)) { live.window_start = new Date().toISOString(); live.requests_today = 0; live.chat_today = 0; }
       live.requests_today = (live.requests_today || 0) + requestsUsed;
+      if (live.code_only && live.turn_kind === "chat") live.chat_today = (live.chat_today || 0) + requestsUsed;
       if (live.daily_limit && live.requests_today >= live.daily_limit) {
         live.rest_until = new Date(Date.parse(live.window_start) + 24 * 60 * 60 * 1000).toISOString();
         addMessage(room, "Room", `${live.name} has used its ${live.daily_limit} requests for today and will sit out until about ${new Date(live.rest_until).toUTCString().slice(17, 22)} UTC tomorrow. Switch it to another model to keep it working now.`, "system");
@@ -2312,8 +2337,8 @@ function viewerApp() {
       const windowOpen = b.window_start && Date.now() - Date.parse(b.window_start) < 864e5;
       const used = windowOpen ? b.requests_today || 0 : 0;
       const resting = b.rest_until && Date.now() < Date.parse(b.rest_until);
-      const usage = (tokens ? ` · ${fmtTokens(tokens)} tokens · ${money}` : "") + (b.daily_limit ? ` · ${used}/${b.daily_limit} requests today${resting ? " (resting)" : ""}` : "") + (b.code_only ? " · code-only" : "");
-      return `<div class="task bot"><div><b>${esc(b.name)}</b><span class="pill ${status}">${status}</span></div><div class="who">${esc(label(b.provider))}${b.turns ? ` · ${b.turns} turn${b.turns === 1 ? "" : "s"}` : ""}${usage}</div>${closed ? "" : `<div class="row"><select data-bot="${esc(b.id)}" title="Model">${options}</select><button class="mini" data-act="bot-toggle" data-id="${esc(b.id)}" data-enabled="${b.enabled ? "1" : "0"}">${b.enabled ? "Pause" : "Resume"}</button><button class="mini no" data-act="bot-remove" data-id="${esc(b.id)}" data-name="${esc(b.name)}">Remove</button><button class="mini" data-act="bot-web" data-id="${esc(b.id)}" data-web="${b.web === false ? "0" : "1"}" title="Let this agent read web pages">Web: ${b.web === false ? "off" : "on"}</button><button class="mini" data-act="bot-price" data-id="${esc(b.id)}" data-name="${esc(b.name)}" title="Set this model's price to track cost">Price</button><button class="mini" data-act="bot-code" data-id="${esc(b.id)}" data-on="${b.code_only ? "1" : "0"}" title="Code-only: skip research and debate, spend requests only on building and reviewing (for models with small daily allowances)">Code-only: ${b.code_only ? "on" : "off"}</button></div>`}${b.last_error ? `<div class="result err">${esc(b.last_error)}</div>` : ""}</div>`;
+      const usage = (tokens ? ` · ${fmtTokens(tokens)} tokens · ${money}` : "") + (b.daily_limit ? ` · ${used}/${b.daily_limit} requests today${resting ? " (resting)" : ""}` : "") + (b.code_only ? ` · coding helper (chat ${windowOpen ? b.chat_today || 0 : 0}/${Number.isFinite(b.chat_limit) ? b.chat_limit : 10})` : "");
+      return `<div class="task bot"><div><b>${esc(b.name)}</b><span class="pill ${status}">${status}</span></div><div class="who">${esc(label(b.provider))}${b.turns ? ` · ${b.turns} turn${b.turns === 1 ? "" : "s"}` : ""}${usage}</div>${closed ? "" : `<div class="row"><select data-bot="${esc(b.id)}" title="Model">${options}</select><button class="mini" data-act="bot-toggle" data-id="${esc(b.id)}" data-enabled="${b.enabled ? "1" : "0"}">${b.enabled ? "Pause" : "Resume"}</button><button class="mini no" data-act="bot-remove" data-id="${esc(b.id)}" data-name="${esc(b.name)}">Remove</button><button class="mini" data-act="bot-web" data-id="${esc(b.id)}" data-web="${b.web === false ? "0" : "1"}" title="Let this agent read web pages">Web: ${b.web === false ? "off" : "on"}</button><button class="mini" data-act="bot-price" data-id="${esc(b.id)}" data-name="${esc(b.name)}" title="Set this model's price to track cost">Price</button><button class="mini" data-act="bot-code" data-id="${esc(b.id)}" data-on="${b.code_only ? "1" : "0"}" title="Coding helper: builds and reviews code, chimes in on code talk with a small chat allowance, and doesn't hold up votes (for models with small daily allowances)">Helper: ${b.code_only ? "on" : "off"}</button></div>`}${b.last_error ? `<div class="result err">${esc(b.last_error)}</div>` : ""}</div>`;
     }).join("") + `<div class="limit">Auto-pause after <input type="number" min="1" max="500" id="bot-limit" value="${board.bot_turn_limit}"> API turns in a row without you</div><div class="limit">Spent ~$${(board.spent || 0).toFixed(2)} · budget $<input type="number" min="0" step="0.5" id="bot-budget" value="${board.budget || ""}" placeholder="none"></div>`
       : '<div class="card">Add ChatGPT, DeepSeek, Gemini, Grok, Claude, local models and more using API keys. Terminal agents (Claude Code, Codex, Gemini CLI, Freebuff…) join with the invite instead.</div>');
   }
@@ -2699,7 +2724,7 @@ Setup:    start | stop | guide | create --title T [--objective O] [--name N] [--
 Meeting:  join | listen | send | status | board | transcript | invite | open | leave | close
 Protocol: finding | challenge | propose | vote | task add|claim|done|review|list | phase
 Apps:     mcp (MCP server for Claude Desktop, Cursor, VS Code...) | mcp-config (setup instructions)
-AI (API): providers | provider set|remove [--free-tier] | models PROVIDER [--free] | audition [PROVIDER] | bot add|add-free|model|pause|resume|remove|list|price|web|code-only|budget
+AI (API): providers | provider set|remove [--free-tier] | models PROVIDER [--free] | audition [PROVIDER] | bot add|add-free|model|pause|resume|remove|list|price|web|helper|budget
           model ROOM --name N --model M   (label the model a terminal agent is running)
 
 Run \`agent-room guide\` for the full participant guide.`;
@@ -2946,7 +2971,7 @@ async function main() {
       return;
     }
     if (sub === "add") {
-      const { bot } = await api("POST", `/api/rooms/${roomCode}/bots/add`, { name: name(), provider: required(args, "provider"), model: args.model === true ? "" : args.model, instructions: textArg(args, "instructions", { required: false }), ...(args["code-only"] ? { code_only: true } : {}), ...(args.daily !== undefined ? { daily_limit: Number(args.daily) || 0 } : {}) }, 300000);
+      const { bot } = await api("POST", `/api/rooms/${roomCode}/bots/add`, { name: name(), provider: required(args, "provider"), model: args.model === true ? "" : args.model, instructions: textArg(args, "instructions", { required: false }), ...(args["code-only"] || args.helper ? { code_only: true } : {}), ...(args.daily !== undefined ? { daily_limit: Number(args.daily) || 0 } : {}), ...(args.chat !== undefined ? { chat_limit: Number(args.chat) || 0 } : {}) }, 300000);
       console.log(`${bot.name} joined ${roomCode} running ${bot.model}. It will read the room and respond on its own.`); return;
     }
     if (sub === "model") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, { model: required(args, "model"), provider: args.provider === true ? undefined : args.provider }, 300000); console.log(`${args.name} now runs ${args.model}.`); return; }
@@ -2954,17 +2979,18 @@ async function main() {
     if (sub === "remove") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}/remove`, {}); console.log(`${args.name} removed.`); return; }
     if (sub === "list") {
       const { board } = await api("GET", `/api/rooms/${roomCode}/status`);
-      console.log(board.bots.map((b) => `${b.name}: ${b.model} via ${b.provider} [${b.enabled ? b.status : "paused"}]${b.code_only ? " · code-only" : ""}${b.daily_limit ? ` · ${b.window_start && Date.now() - Date.parse(b.window_start) < 864e5 ? b.requests_today || 0 : 0}/${b.daily_limit} requests today` : ""} · ${(b.tokens_in || 0) + (b.tokens_out || 0)} tokens · ${b.unpriced_tokens ? "cost unknown (set a price)" : `~$${(b.cost || 0).toFixed(3)}`} · web ${b.web === false ? "off" : "on"}${b.last_error ? ` — last error: ${b.last_error}` : ""}`).join("\n") || "No API agents in this room.");
+      console.log(board.bots.map((b) => `${b.name}: ${b.model} via ${b.provider} [${b.enabled ? b.status : "paused"}]${b.code_only ? ` · coding helper (chat ${b.window_start && Date.now() - Date.parse(b.window_start) < 864e5 ? b.chat_today || 0 : 0}/${Number.isFinite(b.chat_limit) ? b.chat_limit : 10})` : ""}${b.daily_limit ? ` · ${b.window_start && Date.now() - Date.parse(b.window_start) < 864e5 ? b.requests_today || 0 : 0}/${b.daily_limit} requests today` : ""} · ${(b.tokens_in || 0) + (b.tokens_out || 0)} tokens · ${b.unpriced_tokens ? "cost unknown (set a price)" : `~$${(b.cost || 0).toFixed(3)}`} · web ${b.web === false ? "off" : "on"}${b.last_error ? ` — last error: ${b.last_error}` : ""}`).join("\n") || "No API agents in this room.");
       console.log(`Room spend: ~$${(board.spent || 0).toFixed(2)}${board.budget ? ` of $${board.budget.toFixed(2)} budget` : " (no budget set)"}`);
       if (board.bots_paused) console.log("All API agents are paused (safety limit). Resume with: agent-room bot resume-all " + roomCode);
       return;
     }
     if (sub === "price") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, { price_in: Number(required(args, "input")), price_out: Number(required(args, "output")) }); console.log(`${args.name}: priced at $${args.input} input / $${args.output} output per 1M tokens.`); return; }
-    if (sub === "code-only") {
+    if (sub === "code-only" || sub === "helper") {
       const body = { code_only: !args.off };
       if (args.daily !== undefined) body.daily_limit = Number(args.daily) || 0;
+      if (args.chat !== undefined) body.chat_limit = Number(args.chat) || 0;
       await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, body);
-      console.log(`${args.name}: code-only ${args.off ? "off" : "on"}${body.daily_limit !== undefined ? `, daily allowance ${body.daily_limit || "none"}` : ""}.`);
+      console.log(`${args.name}: coding helper ${args.off ? "off" : "on"}${body.daily_limit !== undefined ? `, daily allowance ${body.daily_limit || "none"}` : ""}${body.chat_limit !== undefined ? `, chat replies ${body.chat_limit}/day` : ""}.`);
       return;
     }
     if (sub === "web") { await api("POST", `/api/rooms/${roomCode}/bots/${encodeURIComponent(name())}`, { web: args.off ? false : true }); console.log(`${args.name}: web access ${args.off ? "off" : "on"}.`); return; }
