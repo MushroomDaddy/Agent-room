@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const PID_PATH = path.join(DATA_DIR, "server.pid");
 const LOG_PATH = path.join(DATA_DIR, "server.log");
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const VERSION = "0.11.1";
+const VERSION = "0.11.2";
 const waiters = new Map();
 const LEGACY_PARTICIPANT_COLORS = ["#A9C7FF", "#FFB4A9", "#A8E6CF", "#FFD6A5", "#D5B8FF", "#9EE7E5", "#F7B7D2", "#C7E9A0", "#F6C7A8", "#B9C6FF"];
 const PARTICIPANT_COLORS = ["#5B8CFF", "#FF6B5E", "#34C77B", "#F2B134", "#A970FF", "#20B8CC", "#F05DAA", "#78C442", "#F28A3E", "#6E79FF"];
@@ -1052,7 +1052,7 @@ async function listModels(id) {
 
 // Pick a varied panel of free models: one per company first (largest context first), then fill.
 // Free models that could plausibly hold a debate: chat models, not routers, not tiny.
-const STRONG_FAMILIES = /kimi|glm|deepseek|qwen-?3|gpt-oss|nemotron.*(ultra|super)|llama-?4|mistral-(large|medium)|devstral|codestral|minimax|gemini-\d|ernie|flint|command-a/i;
+const STRONG_FAMILIES = /kimi|glm|deepseek|qwen-?3|gpt-oss|nemotron.*(ultra|super)|llama-?4|mistral-(large|medium)|devstral|codestral|minimax|gemini-\d|ernie|flint|command-a|step-\d|laguna/i;
 // Newer first within a family: "gemini-3.8-flash" before "gemini-2.5-flash".
 const versionOf = (id) => Number(String(id).split("/").pop().match(/(\d+(?:\.\d+)?)/)?.[1] || 0);
 const FREE_PER_PROVIDER = 10;
@@ -1060,7 +1060,7 @@ function eligibleFree(details, exclude) {
   const tiny = (id) => { const size = String(id).toLowerCase().match(/(?:^|[-_/])(\d+(?:\.\d+)?)b(?:$|[-_:])/); return size ? Number(size[1]) < 4 : false; };
   return details.filter((model) => model.free && model.text && !tiny(model.id) && !exclude.has(model.id)
     && !/(^|\/)(auto|router|free)(:|$)/i.test(model.id)
-    && !/lyria|tts|whisper|embed|moderation|guard|safety|rerank|reward|imagen|image|veo|audio|speech|transcri|retriev|parse|ocr|clip|aqa|live|robotics|computer-use|nano-banana|genie|orpheus|deep-research|antigravity|translate|customtools|-latest$/i.test(model.id))
+    && !/lyria|tts|whisper|embed|moderation|guard|safety|rerank|reward|imagen|image|veo|audio|speech|transcri|retriev|parse|ocr|clip|aqa|live|robotics|computer-use|nano-banana|genie|orpheus|detector|calibration|gliner|pii|topic-control|nemoguard|starcoder|deep-research|antigravity|translate|customtools|-latest$/i.test(model.id))
     // Large provider catalogs: audition the strongest-looking families first, and only a handful.
     .sort((a, b) => (STRONG_FAMILIES.test(b.id) - STRONG_FAMILIES.test(a.id)) || ((b.score ?? -1) - (a.score ?? -1))
       || (/lite|mini|nano|small/i.test(a.id) - /lite|mini|nano|small/i.test(b.id)) || (versionOf(b.id) - versionOf(a.id)) || ((b.context || 0) - (a.context || 0)))
